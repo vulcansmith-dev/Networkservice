@@ -1,0 +1,32 @@
+# Network Service Failover configuration.
+# Copy to failover.properties (or pass a path: java Client my.properties).
+# Any value can also be set via -D<key>=<value> on the command line.
+
+# Endpoints, index-based. Index 0 = primary, 1..n = backups (tried in order).
+server.0.name=PRIMARY
+server.0.host=127.0.0.1
+server.0.port=5000
+
+server.1.name=BACKUP-1
+server.1.host=127.0.0.1
+server.1.port=6000
+
+# Optional second backup:
+# server.2.name=BACKUP-2
+# server.2.host=127.0.0.1
+# server.2.port=6001
+
+# Client timing / thresholds
+connect.timeout.ms=2000
+response.timeout.ms=2000
+heartbeat.interval.ms=1000
+max.retries=3
+
+# Optional failback to the primary once it is healthy again (default: off)
+failback.enabled=false
+failback.interval.ms=10000
+
+# Server-side limits
+server.max.connections=50
+server.idle.timeout.ms=60000
+server.worker.threads=16

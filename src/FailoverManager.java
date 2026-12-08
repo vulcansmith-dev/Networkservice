@@ -1,285 +1,557 @@
 import java.io.BufferedReader;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 
 /**
- * Client-side failover manager.
+ * Client-side failover engine.
  *
- * Holds the current TCP connection (primary on port 5000, backup on port
- * 6000), performs heartbeat checks with a configurable response timeout and
- * retry threshold, and switches to the other server when the current one
- * stops answering. All socket I/O is serialized on ioLock so heartbeat
- * traffic and user messages can never interleave on the stream, and the
- * failoverInProgress flag guarantees only one failover runs at a time.
+ * State machine (see ConnectionState):
+ *   DISCONNECTED -> CONNECTING -> CONNECTED_PRIMARY / CONNECTED_BACKUP
+ *   CONNECTED_* -> FAILING_OVER -> CONNECTED_* | SERVICE_UNAVAILABLE
+ *   SERVICE_UNAVAILABLE -> CONNECTING -> CONNECTED_*   (periodic retry)
+ *
+ * Concurrency model:
+ *   - heartbeatTick() is synchronized: heartbeats, failover and reconnect
+ *     attempts can never run concurrently with each other.
+ *   - sendMessage() only touches the socket under ioLock and only when the
+ *     state is CONNECTED_*; a failover holds ioLock while swapping sockets,
+ *     so a user message can never write to a half-closed connection.
+ *   - failoverRunning (AtomicBoolean) additionally guards re-entrant
+ *     failover triggered from outside the tick.
+ *
+ * Wire protocol (see Protocol): MSG <id> <payload> -> ACK <id> <name> <payload>,
+ * HEARTBEAT <seq> -> HEARTBEAT_OK <name> <seq>. Responses are validated by
+ * ID/sequence number, so stale or invalid replies are detected rather than
+ * silently accepted. Application messages are never auto-retried after an
+ * ambiguous failure (the server may have processed them).
  */
 public class FailoverManager {
 
-    // ---- Tunables ----
-    private static final int PRIMARY_PORT = 5000;
-    private static final int BACKUP_PORT = 6000;
-    private static final String HOST = "127.0.0.1";
-    private static final int CONNECT_TIMEOUT_MS = 2000;
-    private static final int RESPONSE_TIMEOUT_MS = 2000;   // socket read timeout
-    private static final int MAX_RETRIES = 3;               // failed heartbeats before failover
-    // -------------------
-
-    private static final String HEARTBEAT = "HEARTBEAT";
-
-    private static class Endpoint {
-        final String name;
-        final int port;
-        Endpoint(String name, int port) { this.name = name; this.port = port; }
-        String label() { return name + " (" + HOST + ":" + port + ")"; }
-    }
-
-    private final Endpoint primary = new Endpoint("PRIMARY", PRIMARY_PORT);
-    private final Endpoint backup = new Endpoint("BACKUP", BACKUP_PORT);
+    private final FailoverConfig config;
+    private final Metrics metrics;
 
     private final Object ioLock = new Object();
-    private final AtomicBoolean failoverInProgress = new AtomicBoolean(false);
+    private final AtomicBoolean failoverRunning = new AtomicBoolean(false);
+    private final AtomicLong messageId = new AtomicLong();
+    private final AtomicLong heartbeatSeq = new AtomicLong();
 
+    private volatile ConnectionState state = ConnectionState.DISCONNECTED;
     private volatile Endpoint current;
+    private volatile int currentIndex = -1;
     private volatile Socket socket;
     private volatile BufferedReader in;
     private volatile PrintWriter out;
 
-    private volatile boolean serviceAvailable = false;
-    private volatile int consecutiveFailures = 0;
-    private volatile long firstFailureNanos = -1;  // first failed heartbeat of current outage
-    private volatile long outageStartNanos = -1;   // start of the current service outage
+    private int consecutiveFailures = 0;
+    private long firstFailureNanos = -1;   // first failed heartbeat of outage
+    private long outageStartNanos = -1;    // same, used for interruption metric
+    private long unavailableSinceNanos = -1; // entry into SERVICE_UNAVAILABLE
+    private long lastFailbackProbeNanos = 0;
+    private volatile boolean shutdown = false;
 
-    public boolean isServiceAvailable() {
-        return serviceAvailable;
+    private ScheduledExecutorService scheduler;
+
+    public FailoverManager(FailoverConfig config, Metrics metrics) {
+        this.config = config;
+        this.metrics = metrics;
     }
 
-    public String currentServerName() {
-        return current == null ? "NONE" : current.name;
+    // ---------------- public state accessors ----------------
+
+    public ConnectionState getState() {
+        return state;
     }
+
+    public Endpoint getCurrentEndpoint() {
+        return current;
+    }
+
+    public boolean isConnected() {
+        ConnectionState s = state;
+        return s == ConnectionState.CONNECTED_PRIMARY || s == ConnectionState.CONNECTED_BACKUP;
+    }
+
+    public Metrics getMetrics() {
+        return metrics;
+    }
+
+    // ---------------- lifecycle ----------------
 
     /**
-     * Connect to the primary server. Returns true on success.
+     * Attempts the initial connection, trying endpoints in configured order
+     * (primary first, then backups).
      */
-    public synchronized boolean connectInitial() {
-        if (connectTo(primary) && handshake()) {
-            serviceAvailable = true;
-            consecutiveFailures = 0;
-            return true;
+    public synchronized boolean start() {
+        if (shutdown) {
+            return false;
         }
-        serviceAvailable = false;
+        transition(ConnectionState.CONNECTING);
+        for (Endpoint e : config.endpoints) {
+            if (tryConnect(e)) {
+                onConnected(e);
+                return true;
+            }
+        }
+        transition(ConnectionState.SERVICE_UNAVAILABLE);
+        unavailableSinceNanos = System.nanoTime();
+        outageStartNanos = System.nanoTime();
+        System.out.println("[CLIENT] No endpoint reachable at startup.");
         return false;
     }
 
+    /** Starts the periodic heartbeat scheduler (used by the interactive client). */
+    public void startHeartbeatScheduler() {
+        if (scheduler != null) {
+            return;
+        }
+        scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "heartbeat-scheduler");
+            t.setDaemon(true);
+            return t;
+        });
+        scheduler.scheduleAtFixedRate(this::heartbeatTickSafe,
+                config.heartbeatIntervalMs, config.heartbeatIntervalMs, TimeUnit.MILLISECONDS);
+    }
+
+    /** Shuts down the manager: stops the scheduler and closes the socket. */
+    public synchronized void shutdown() {
+        shutdown = true;
+        if (scheduler != null) {
+            scheduler.shutdownNow();
+            scheduler = null;
+        }
+        // Update state before closing streams so senders never observe
+        // CONNECTED_* with nulled streams.
+        transition(ConnectionState.DISCONNECTED);
+        closeConnection();
+        metrics.closeAvailabilityWindow();
+    }
+
+    private void heartbeatTickSafe() {
+        try {
+            heartbeatTick();
+        } catch (Exception e) {
+            System.out.println("[CLIENT] Heartbeat error: " + e);
+        }
+    }
+
+    // ---------------- user messaging ----------------
+
     /**
-     * Sends a user message on the current connection.
-     * Returns the server response, or null on failure (metrics are updated).
+     * Sends an application message on the current connection.
+     *
+     * @return the server payload on success, or null on failure. On an
+     *         ambiguous failure (timeout/reset after write) the message is
+     *         counted as failed and NOT retried, because the server may
+     *         already have processed it.
      */
-    public String sendMessage(String message) {
-        if (!serviceAvailable) {
+    public Protocol.AckResult sendMessage(String payload) {
+        if (!isConnected()) {
+            metrics.appRequestFailed();
             return null;
         }
+        long id = messageId.incrementAndGet();
         synchronized (ioLock) {
-            if (!serviceAvailable) {
+            if (!isConnected() || out == null || in == null) {
+                metrics.appRequestFailed();
                 return null;
             }
             try {
-                out.println(message);
-                out.flush();
-                String response = in.readLine();
-                if (response == null) {
-                    throw new IOException("connection closed by server");
+                String reply = requestResponse(
+                        Protocol.message(id, payload),
+                        line -> Protocol.parseAck(line, id) != null,
+                        config.responseTimeoutMs);
+                Protocol.AckResult ack = Protocol.parseAck(reply, id);
+                if (ack == null) {
+                    throw new IOException("invalid ACK response");
                 }
-                Metrics.messageSucceeded();
-                return response;
-            } catch (IOException | NullPointerException e) {
-                Metrics.messageFailed();
-                System.out.println("[CLIENT] Send/receive failed: " + e.getMessage());
-                // A failed send strongly suggests the server is gone; nudge
-                // the heartbeat loop into a failover attempt sooner.
-                consecutiveFailures = Math.max(consecutiveFailures, MAX_RETRIES - 1);
+                metrics.appRequestSucceeded();
+                return ack;
+            } catch (IOException e) {
+                metrics.appRequestFailed();
+                System.out.println("[CLIENT] Message " + id + " failed: " + e.getMessage()
+                        + " (not retried - outcome ambiguous)");
+                // A failed send suggests the peer may be gone; nudge the
+                // heartbeat logic toward failover on its next tick.
+                consecutiveFailures = Math.max(consecutiveFailures, config.maxRetries - 1);
                 return null;
             }
         }
     }
 
+    // ---------------- heartbeat / failover engine ----------------
+
     /**
-     * One heartbeat cycle. Called periodically by the scheduler thread.
-     * - If the service is up: send HEARTBEAT; reset or count failures.
-     * - If failures reach MAX_RETRIES: declare the server dead and fail over.
-     * - If the service is down: try to reconnect to a reachable server.
+     * One monitoring cycle. Synchronized so ticks can never overlap; also
+     * invoked directly by tests.
      */
-    public void heartbeatTick() {
-        if (!serviceAvailable) {
-            attemptReconnect();
+    public synchronized void heartbeatTick() {
+        if (shutdown) {
             return;
         }
+        switch (state) {
+            case CONNECTED_PRIMARY:
+            case CONNECTED_BACKUP:
+                doHeartbeat();
+                break;
+            case DISCONNECTED:
+            case SERVICE_UNAVAILABLE:
+                attemptReconnect();
+                break;
+            case CONNECTING:
+            case FAILING_OVER:
+            default:
+                break; // another path owns the transition
+        }
+        maybeFailback();
+    }
 
+    private void doHeartbeat() {
+        long seq = heartbeatSeq.incrementAndGet();
         String reply;
         synchronized (ioLock) {
-            try {
-                out.println(HEARTBEAT);
-                out.flush();
-                reply = in.readLine();
-                if (reply == null) {
-                    throw new IOException("connection closed by server");
-                }
-            } catch (IOException | NullPointerException e) {
+            if (out == null || in == null) {
                 reply = null;
+            } else {
+                try {
+                    reply = requestResponse(Protocol.heartbeat(seq),
+                            line -> Protocol.isHeartbeatOk(line, seq),
+                            config.responseTimeoutMs);
+                } catch (IOException e) {
+                    reply = null;
+                }
             }
         }
 
-        if (reply != null && reply.startsWith("HEARTBEAT_OK")) {
+        if (reply != null) {
+            metrics.heartbeatSucceeded();
             consecutiveFailures = 0;
             firstFailureNanos = -1;
+            outageStartNanos = -1;
             return;
         }
 
+        metrics.heartbeatFailed();
         if (firstFailureNanos < 0) {
             firstFailureNanos = System.nanoTime();
             outageStartNanos = firstFailureNanos;
         }
         consecutiveFailures++;
         System.out.println("[CLIENT] Heartbeat failed (" + consecutiveFailures
-                + "/" + MAX_RETRIES + ") on " + currentServerName());
+                + "/" + config.maxRetries + ") on " + current.label());
 
-        if (consecutiveFailures >= MAX_RETRIES) {
-            long detectionNanos = System.nanoTime() - firstFailureNanos;
-            Metrics.recordFailureDetection(detectionNanos);
-            System.out.println("[CLIENT] " + currentServerName()
-                    + " declared UNRESPONSIVE. Detection time: "
-                    + String.format("%.1f", detectionNanos / 1_000_000.0) + " ms");
+        if (consecutiveFailures >= config.maxRetries) {
+            long detection = System.nanoTime() - firstFailureNanos;
+            metrics.recordDetection(detection);
+            System.out.println("[CLIENT] " + current.label() + " UNRESPONSIVE."
+                    + " Detection time: " + String.format("%.1f", detection / 1e6) + " ms");
             failover();
         }
     }
 
     /**
-     * Switch to the other endpoint. Guarded so only one failover attempt
-     * can run at a time; user sends and heartbeats are blocked meanwhile.
+     * Switches to the next reachable endpoint. Tries every configured
+     * endpoint once, in order after the current one (wrapping around, so a
+     * recovered primary can be reached again after all backups fail).
      */
     private void failover() {
-        if (!failoverInProgress.compareAndSet(false, true)) {
+        if (!failoverRunning.compareAndSet(false, true)) {
             return;
         }
         try {
-            Endpoint dead = current;
-            Endpoint target = (dead == primary) ? backup : primary;
-            System.out.println("[CLIENT] Attempting failover " + dead.label()
-                    + " -> " + target.label());
-
+            long failoverStart = System.nanoTime();
+            transition(ConnectionState.FAILING_OVER);
             closeConnection();
-            serviceAvailable = false;
 
-            long connectStart = System.nanoTime();
-            boolean ok = connectTo(target) && handshake();
-            Metrics.recordBackupConnect(System.nanoTime() - connectStart);
-
-            if (ok) {
-                current = target;
-                serviceAvailable = true;
-                consecutiveFailures = 0;
-                long total = System.nanoTime() - outageStartNanos;
-                Metrics.recordTotalFailover(total);
-                Metrics.recordDowntime(total); // outage lasted the whole failover
-                firstFailureNanos = -1;
-                outageStartNanos = -1;
-                System.out.println("[CLIENT] FAILOVER COMPLETE -> now connected to "
-                        + target.label());
-                System.out.println("[CLIENT] Total failover time: "
-                        + String.format("%.1f", total / 1_000_000.0) + " ms");
-                Metrics.printReport();
-            } else {
-                System.out.println("[CLIENT] SERVICE UNAVAILABLE - " + target.label()
-                        + " also unreachable. Retrying periodically.");
-            }
-        } finally {
-            failoverInProgress.set(false);
-        }
-    }
-
-    /**
-     * When the service is fully down, periodically try to reach a server
-     * again, trying the endpoint we are not currently pinned to first.
-     */
-    private void attemptReconnect() {
-        if (!failoverInProgress.compareAndSet(false, true)) {
-            return;
-        }
-        try {
-            closeConnection();
-            Endpoint[] order = (current == primary)
-                    ? new Endpoint[]{backup, primary}
-                    : new Endpoint[]{primary, backup};
+            List<Endpoint> order = failoverOrder();
+            Endpoint connected = null;
             for (Endpoint e : order) {
-                long connectStart = System.nanoTime();
-                if (connectTo(e) && handshake()) {
-                    Metrics.recordBackupConnect(System.nanoTime() - connectStart);
-                    current = e;
-                    serviceAvailable = true;
-                    consecutiveFailures = 0;
-                    long outageStart = outageStartNanos > 0 ? outageStartNanos : System.nanoTime();
-                    long total = System.nanoTime() - outageStart;
-                    Metrics.recordTotalFailover(total);
-                    Metrics.recordDowntime(total);
-                    firstFailureNanos = -1;
-                    outageStartNanos = -1;
-                    System.out.println("[CLIENT] SERVICE RESTORED -> connected to " + e.label());
-                    Metrics.printReport();
-                    return;
+                if (tryConnect(e)) {
+                    connected = e;
+                    break;
                 }
             }
-            System.out.println("[CLIENT] SERVICE UNAVAILABLE - both servers unreachable.");
+
+            long outageStart = outageStartNanos;
+            metrics.recordFailover(System.nanoTime() - failoverStart);
+            if (connected != null) {
+                onConnected(connected);
+                long interruption = outageStart > 0
+                        ? System.nanoTime() - outageStart : -1;
+                metrics.recordInterruption(interruption);
+                System.out.println("[CLIENT] FAILOVER COMPLETE -> " + connected.label()
+                        + " (failover " + String.format("%.1f", (System.nanoTime() - failoverStart) / 1e6)
+                        + " ms, interruption " + String.format("%.1f", interruption / 1e6) + " ms)");
+            } else {
+                transition(ConnectionState.SERVICE_UNAVAILABLE);
+                unavailableSinceNanos = System.nanoTime();
+                System.out.println("[CLIENT] SERVICE UNAVAILABLE - no endpoint reachable."
+                        + " Retrying periodically.");
+            }
         } finally {
-            failoverInProgress.set(false);
+            failoverRunning.set(false);
         }
     }
 
-    /** Opens a TCP connection with timeouts and assigns the stream fields. */
-    private boolean connectTo(Endpoint e) {
+    /** Periodic reconnect while DISCONNECTED / SERVICE_UNAVAILABLE. */
+    private void attemptReconnect() {
+        if (!failoverRunning.compareAndSet(false, true)) {
+            return;
+        }
         try {
-            Socket s = new Socket();
-            s.connect(new InetSocketAddress(HOST, e.port), CONNECT_TIMEOUT_MS);
-            s.setSoTimeout(RESPONSE_TIMEOUT_MS);
-            socket = s;
-            in = new BufferedReader(new InputStreamReader(s.getInputStream()));
-            out = new PrintWriter(s.getOutputStream(), true);
-            current = e;
-            System.out.println("[CLIENT] TCP connection established to " + e.label());
-            return true;
-        } catch (IOException ex) {
-            System.out.println("[CLIENT] Cannot connect to " + e.label() + ": " + ex.getMessage());
             closeConnection();
+            transition(ConnectionState.CONNECTING);
+
+            List<Endpoint> order = failoverOrder();
+            Endpoint connected = null;
+            for (Endpoint e : order) {
+                if (tryConnect(e)) {
+                    connected = e;
+                    break;
+                }
+            }
+
+            long outageStart = outageStartNanos;
+            long unavailableStart = unavailableSinceNanos;
+            if (connected != null) {
+                onConnected(connected);
+                long interruption = outageStart > 0
+                        ? System.nanoTime() - outageStart : -1;
+                metrics.recordInterruption(interruption);
+                if (unavailableStart > 0) {
+                    metrics.recordRecovery(System.nanoTime() - unavailableStart);
+                    unavailableSinceNanos = -1;
+                }
+                System.out.println("[CLIENT] SERVICE RESTORED -> " + connected.label());
+            } else {
+                transition(ConnectionState.SERVICE_UNAVAILABLE);
+                if (unavailableSinceNanos < 0) {
+                    unavailableSinceNanos = System.nanoTime();
+                }
+                System.out.println("[CLIENT] SERVICE UNAVAILABLE - all endpoints unreachable.");
+            }
+        } finally {
+            failoverRunning.set(false);
+        }
+    }
+
+    /** Endpoints to try, in order, starting after the current index (wraps). */
+    private List<Endpoint> failoverOrder() {
+        List<Endpoint> all = config.endpoints;
+        List<Endpoint> order = new ArrayList<>(all.size());
+        int n = all.size();
+        int start = (currentIndex + 1) % n;
+        for (int k = 0; k < n; k++) {
+            order.add(all.get((start + k) % n));
+        }
+        return order;
+    }
+
+    /** Optional failback: probe the primary while sitting on a backup. */
+    private void maybeFailback() {
+        if (!config.failbackEnabled
+                || state != ConnectionState.CONNECTED_BACKUP
+                || shutdown) {
+            return;
+        }
+        long now = System.nanoTime();
+        if (now - lastFailbackProbeNanos < config.failbackIntervalMs * 1_000_000L) {
+            return;
+        }
+        lastFailbackProbeNanos = now;
+        Endpoint primary = config.primary();
+        if (probeEndpoint(primary)) {
+            System.out.println("[CLIENT] Primary " + primary.label()
+                    + " healthy again; failing back.");
+            if (failoverRunning.compareAndSet(false, true)) {
+                try {
+                    long failoverStart = System.nanoTime();
+                    transition(ConnectionState.FAILING_OVER);
+                    closeConnection();
+                    if (tryConnect(primary)) {
+                        onConnected(primary);
+                        metrics.recordFailover(System.nanoTime() - failoverStart);
+                        System.out.println("[CLIENT] FAILBACK COMPLETE -> " + primary.label());
+                    } else {
+                        transition(ConnectionState.SERVICE_UNAVAILABLE);
+                    }
+                } finally {
+                    failoverRunning.set(false);
+                }
+            }
+        }
+    }
+
+    // ---------------- connection primitives ----------------
+
+    /** TCP connect + heartbeat handshake. On success installs the streams. */
+    private boolean tryConnect(Endpoint e) {
+        metrics.connectAttempted();
+        long connectStart = System.nanoTime();
+        Socket s;
+        try {
+            s = new Socket();
+            s.connect(new InetSocketAddress(e.host, e.port), config.connectTimeoutMs);
+            s.setSoTimeout(config.responseTimeoutMs);
+            s.setTcpNoDelay(true);
+        } catch (IOException ex) {
+            metrics.recordConnect(System.nanoTime() - connectStart);
+            System.out.println("[CLIENT] Cannot connect to " + e.label() + ": " + ex.getMessage());
+            return false;
+        }
+        metrics.recordConnect(System.nanoTime() - connectStart);
+
+        long hsStart = System.nanoTime();
+        boolean ok = handshake(s, e);
+        metrics.recordHandshake(System.nanoTime() - hsStart);
+        if (!ok) {
+            closeQuietly(s);
+            System.out.println("[CLIENT] Handshake failed with " + e.label());
+            return false;
+        }
+
+        synchronized (ioLock) {
+            // If a failover is swapping connections this method is only
+            // called with ioLock NOT held; install atomically under the lock.
+            try {
+                in = new BufferedReader(new InputStreamReader(s.getInputStream()));
+                out = new PrintWriter(s.getOutputStream(), true);
+            } catch (IOException ex) {
+                closeQuietly(s);
+                return false;
+            }
+            socket = s;
+        }
+        metrics.connectSucceeded();
+        System.out.println("[CLIENT] Connected to " + e.label());
+        return true;
+    }
+
+    /** Validates a fresh socket with a heartbeat round-trip, then closes it. */
+    private boolean handshake(Socket s, Endpoint e) {
+        long seq = heartbeatSeq.incrementAndGet();
+        try {
+            PrintWriter w = new PrintWriter(s.getOutputStream(), true);
+            BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream()));
+            w.println(Protocol.heartbeat(seq));
+            w.flush();
+            if (w.checkError()) {
+                return false;
+            }
+            String reply = r.readLine();
+            return Protocol.isHeartbeatOk(reply, seq);
+        } catch (IOException ex) {
             return false;
         }
     }
 
-    /** Verifies the connection is actually usable with a heartbeat round-trip. */
-    private boolean handshake() {
+    /** Lightweight probe used by failback: connect + heartbeat + close. */
+    private boolean probeEndpoint(Endpoint e) {
+        Socket s;
+        try {
+            s = new Socket();
+            s.connect(new InetSocketAddress(e.host, e.port), config.connectTimeoutMs);
+            s.setSoTimeout(config.responseTimeoutMs);
+        } catch (IOException ex) {
+            return false;
+        }
+        boolean ok = handshake(s, e);
+        closeQuietly(s);
+        return ok;
+    }
+
+    /**
+     * Writes a request and reads lines until one satisfies the matcher or
+     * the response deadline expires. Non-matching lines (stale ACKs from an
+     * ambiguous earlier failure, etc.) are discarded.
+     * Must be called with ioLock held and streams installed.
+     */
+    private String requestResponse(String request, Predicate<String> matcher, int timeoutMs)
+            throws IOException {
+        out.println(request);
+        out.flush();
+        if (out.checkError()) {
+            throw new IOException("write failed");
+        }
+        long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+        while (true) {
+            long remainingMs = (deadline - System.nanoTime()) / 1_000_000L;
+            if (remainingMs <= 0) {
+                throw new SocketTimeoutException("response timeout");
+            }
+            // SO_TIMEOUT bounds each read; the deadline bounds the whole exchange.
+            String line = in.readLine();
+            if (line == null) {
+                throw new EOFException("connection closed by server");
+            }
+            if (matcher.test(line)) {
+                return line;
+            }
+            System.out.println("[CLIENT] Discarding non-matching response: " + line);
+        }
+    }
+
+    private void onConnected(Endpoint e) {
+        current = e;
+        currentIndex = config.endpoints.indexOf(e);
+        if (currentIndex < 0) {
+            currentIndex = 0;
+        }
+        consecutiveFailures = 0;
+        firstFailureNanos = -1;
+        outageStartNanos = -1;
+        transition(e == config.primary()
+                ? ConnectionState.CONNECTED_PRIMARY
+                : ConnectionState.CONNECTED_BACKUP);
+    }
+
+    private void transition(ConnectionState next) {
+        ConnectionState prev = state;
+        state = next;
+        boolean wasConnected = prev == ConnectionState.CONNECTED_PRIMARY
+                || prev == ConnectionState.CONNECTED_BACKUP;
+        boolean isConnected = next == ConnectionState.CONNECTED_PRIMARY
+                || next == ConnectionState.CONNECTED_BACKUP;
+        if (wasConnected && !isConnected) {
+            metrics.noteServiceLost();
+        } else if (!wasConnected && isConnected) {
+            metrics.noteServiceRestored();
+        }
+        System.out.println("[CLIENT] State: " + prev + " -> " + next
+                + (current != null ? " (" + current.label() + ")" : ""));
+    }
+
+    /** Closes the active socket and clears stream references atomically. */
+    private void closeConnection() {
         synchronized (ioLock) {
-            try {
-                out.println(HEARTBEAT);
-                out.flush();
-                String reply = in.readLine();
-                return reply != null && reply.startsWith("HEARTBEAT_OK");
-            } catch (IOException | NullPointerException e) {
-                return false;
+            Socket s = socket;
+            socket = null;
+            in = null;
+            out = null;
+            current = null;
+            if (s != null) {
+                closeQuietly(s);
             }
         }
     }
 
-    private void closeConnection() {
-        synchronized (ioLock) {
-            try {
-                if (socket != null) {
-                    socket.close();
-                }
-            } catch (IOException ignored) {
-            }
-            socket = null;
-            in = null;
-            out = null;
+    private static void closeQuietly(Socket s) {
+        try {
+            s.close();
+        } catch (IOException ignored) {
         }
     }
 }

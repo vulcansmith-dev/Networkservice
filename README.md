@@ -1,53 +1,70 @@
 # Java-Based Automatic Server Failover and Network Service Continuity System
 
 A TCP client-server application demonstrating **application-level automatic
-failover**: a client connects to a primary server (port 5000); when the
-primary becomes unresponsive, the client detects the failure via heartbeat
-checks and automatically reconnects to a backup server (port 6000) — no
-client restart required.
+failover**: a client connects to a primary server; when the primary becomes
+unresponsive the client detects the failure via heartbeat checks and
+establishes a **new TCP connection** to a backup server — no client restart
+required. Multiple backups, optional failback, and full metrics are supported.
 
-## How it works
+## Architecture
 
-- **Protocol** (line-based text over TCP):
-  - `HEARTBEAT` → `HEARTBEAT_OK <server>`
-  - any other line → `ECHO: <line>`
-- **Client** (`Client` + `FailoverManager`) sends a heartbeat every
-  **1 s**. Each heartbeat uses a **2 s** socket read timeout. After
-  **3 consecutive failures** the current server is declared unresponsive
-  and the client opens a **new TCP connection** to the other server.
-- If both servers are unreachable the client prints
-  `SERVICE UNAVAILABLE` and keeps retrying every heartbeat interval.
-- **No failback**: once on the backup, the client stays there even if the
-  primary recovers.
-- All socket I/O is serialized (`ioLock`) so heartbeats and user messages
-  never interleave; a single-flight `AtomicBoolean` prevents concurrent
-  failover attempts.
+```
+Client ──TCP──> PRIMARY (server.0, default :5000)
+   │  heartbeat every heartbeat.interval.ms (default 1s)
+   │  response timeout response.timeout.ms (default 2s)
+   │  failover after max.retries (default 3) consecutive failures
+   └──TCP──> BACKUP-1 (server.1, default :6000) → BACKUP-2 (server.2, ...) ...
+```
 
-> Note: TCP does **not** migrate an existing connection. Failover means the
-> client deliberately closes the dead socket and establishes a **new**
-> connection to the backup. There is a small, non-zero downtime while the
-> failure is detected and the new connection is established.
+- **Explicit state machine** (`ConnectionState`): `DISCONNECTED → CONNECTING →
+  CONNECTED_PRIMARY / CONNECTED_BACKUP → FAILING_OVER → CONNECTED_* |
+  SERVICE_UNAVAILABLE → CONNECTING → CONNECTED_*`.
+- **Wire protocol** (`Protocol`), line-based text:
+  - `HEARTBEAT <seq>` → `HEARTBEAT_OK <serverName> <seq>`
+  - `MSG <id> <payload>` → `ACK <id> <serverName> <payload>`
+  - IDs/sequence numbers let the client detect stale, duplicated or invalid
+    responses; ambiguous message failures are counted but **never retried**
+    (the server may already have processed them).
+- **Concurrency**: `heartbeatTick()` is synchronized (heartbeats, failover and
+  reconnect can never overlap); all socket I/O is serialized on `ioLock`;
+  state transitions are atomic with respect to connection swaps.
+- **Servers** (`ServiceServer`, shared by primary/backup): bounded worker
+  thread pool, semaphore connection limit, per-connection idle timeout,
+  graceful shutdown (closes listener + live client sockets + pool),
+  structured `[NAME time] [LEVEL]` logs, and connection/message counters.
+
+> TCP does **not** migrate an existing connection. Failover means the client
+> deliberately closes the dead socket and opens a **new** connection. There
+> is a small, non-zero downtime while failure is detected and the new
+> connection is established.
 
 ## Project structure
 
 ```
 NetworkServiceFailover/
 ├── src/
-│   ├── PrimaryServer.java    # port 5000
-│   ├── BackupServer.java     # port 6000
-│   ├── ServiceServer.java    # shared echo/heartbeat server logic
-│   ├── Client.java           # interactive terminal client
-│   ├── FailoverManager.java  # connection, heartbeat, failover logic
-│   └── Metrics.java          # counters and timing statistics
-├── classes/                  # compiled output (created by build)
-├── run.sh / run.bat          # build & run helpers
+│   ├── PrimaryServer.java      # entry point, server.0 endpoint
+│   ├── BackupServer.java       # entry point, server.1 endpoint
+│   ├── ServiceServer.java      # shared server: pool, limits, graceful stop
+│   ├── Client.java             # interactive terminal client
+│   ├── FailoverManager.java    # state machine, heartbeat, failover, failback
+│   ├── FailoverConfig.java     # properties-based configuration
+│   ├── Endpoint.java           # host/port/name value type
+│   ├── ConnectionState.java    # state machine enum
+│   ├── Protocol.java           # MSG/ACK + HEARTBEAT wire format
+│   └── Metrics.java            # counters, timers, availability
+├── test/
+│   ├── TestRunner.java         # minimal test runner (no dependencies)
+│   └── FailoverTests.java      # 15 automated scenarios + fake servers
+├── classes/                    # compiled output
+├── run.sh / run.bat
+├── failover.properties.example # copy to failover.properties to configure
 └── README.md
 ```
 
 ## Requirements
 
-- Java 11+ (tested on OpenJDK 25). Only `java`/`javac` needed — no
-  external dependencies.
+- Java 11+ (developed/tested on OpenJDK 25). No external dependencies.
 
 ## Compile
 
@@ -55,78 +72,102 @@ NetworkServiceFailover/
 # Linux/macOS
 ./run.sh compile
 
-# or manually:
-mkdir -p classes
-javac -d classes src/*.java
-
 # Windows
 run.bat compile
+
+# Manual:
+mkdir -p classes
+javac -d classes src/*.java
 ```
+
+## Automated tests
+
+```bash
+./run.sh test        # or: run.bat test
+# manual: javac -cp classes -d classes test/*.java
+#         java -Dfailover.quiet=true -cp classes TestRunner
+```
+
+The suite binds ephemeral ports and drives `heartbeatTick()` directly, so it
+runs in ~4 s. It covers: normal operation, primary failure, backup activation,
+backup failure → next backup, both servers down, primary/backup recovery,
+invalid heartbeat responses, connect timeout, connection reset, 80 concurrent
+messages, repeated failovers, shutdown during failover, server shutdown
+mid-session, and opt-in failback.
+
+Latest verified result: **15 passed, 0 failed**.
 
 ## Run — three terminals
 
 | Terminal | Command | Role |
 |----------|---------|------|
-| 1 | `./run.sh primary` | Primary server on `127.0.0.1:5000` |
-| 2 | `./run.sh backup`  | Backup server on `127.0.0.1:6000` |
+| 1 | `./run.sh primary` | Primary server (`server.0`, default `:5000`) |
+| 2 | `./run.sh backup`  | Backup server (`server.1`, default `:6000`) |
 | 3 | `./run.sh client`  | Interactive client |
 
-(On Windows use `run.bat primary|backup|client` instead.)
-
-In the client terminal, type any message and press Enter — replies are
-echoed by the currently connected server. Type `metrics` for statistics
-and `quit` to exit.
+Client commands: any text = application message, `metrics`/`stats` =
+statistics, `status` = connection state, `quit`/`exit` = leave.
 
 ## Simulate primary server failure
 
-Pick one:
+- Type `stop` + Enter in the **primary** terminal, or
+- `Ctrl+C` there, or `pkill -f PrimaryServer` (Linux/macOS).
 
-- Type `stop` + Enter in the **primary server** terminal, or
-- press `Ctrl+C` there, or
-- from any shell: `pkill -f PrimaryServer` (Linux/macOS) or
-  `taskkill /IM java.exe /F` is too broad — prefer closing that window.
+The client prints heartbeat failures, then `UNRESPONSIVE`, then
+`FAILOVER COMPLETE -> BACKUP-1`, and subsequent messages are ACKed by the
+backup. Detection takes roughly `max.retries × (heartbeat interval + up to
+response timeout)`; the failover itself is typically tens of ms on localhost.
 
-Within roughly **4–7 seconds** (3 failed heartbeats × up to 2 s timeout)
-the client prints `PRIMARY ... UNRESPONSIVE`, then `FAILOVER COMPLETE`,
-and subsequent messages are served by `BACKUP`.
+## Configuration
 
-## Test scenarios
+Copy `failover.properties.example` → `failover.properties` (or pass a path:
+`java Client my.properties`). Precedence: `-D` system property > file >
+defaults. Key settings:
 
-1. **Normal operation** — both servers up; client talks to PRIMARY.
-2. **Primary failure** — stop primary; client auto-switches to BACKUP.
-3. **Backup failure** — after failover, stop backup; client reports
-   `SERVICE UNAVAILABLE` and keeps retrying without crashing.
-4. **Both down** — stop both; client keeps printing
-   `SERVICE UNAVAILABLE` and recovers when a server returns.
-5. **Primary recovery** — restart primary while client is on backup;
-   client continues using backup (no automatic failback by design).
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `server.N.host/port/name` | `127.0.0.1:5000` PRIMARY, `:6000` BACKUP-1 | endpoints; index 0 = primary, rest = backups tried in order |
+| `connect.timeout.ms` | 2000 | TCP connect timeout |
+| `response.timeout.ms` | 2000 | per-request read timeout |
+| `heartbeat.interval.ms` | 1000 | heartbeat period |
+| `max.retries` | 3 | failed heartbeats before failover |
+| `failback.enabled` | false | periodically probe primary and return when healthy |
+| `failback.interval.ms` | 10000 | failback probe period |
+| `server.max.connections` | 50 | per-server connection cap |
+| `server.idle.timeout.ms` | 60000 | per-connection idle timeout |
+| `server.worker.threads` | 16 | bounded server worker pool size |
 
 ## Metrics reported
 
-- successful / failed message counts and success rate
-- failure detection time (first failed heartbeat → retry threshold hit)
-- backup connection establishment time
-- total failover time (first observed failure → service restored)
-- estimated downtime (same outage window, reported separately)
+Separate measurements (all `System.nanoTime()`, client-observed):
 
-Timing uses `System.nanoTime()`. Detection time measures from the first
-*observed* heartbeat failure, not the instant the server process died.
+- app requests succeeded / failed + success rate
+- heartbeats succeeded / failed
+- connect attempts / successes + connect duration (avg/last)
+- handshake duration, failure detection duration
+- failover duration, client-observed interruption duration
+- time in `SERVICE_UNAVAILABLE`, recovery duration
+- **client-observed availability %** — fraction of wall-clock time the
+  client considered itself connected. This is *not* an independent
+  server-side availability measurement.
 
-## Tunables
+## Verified behaviour (this environment)
 
-Edit the constants at the top of `FailoverManager.java`:
-
-| Constant | Default | Meaning |
-|----------|---------|---------|
-| `CONNECT_TIMEOUT_MS` | 2000 | TCP connect timeout |
-| `RESPONSE_TIMEOUT_MS` | 2000 | per-request read timeout |
-| `MAX_RETRIES` | 3 | failed heartbeats before failover |
-
-Heartbeat interval is `HEARTBEAT_INTERVAL_MS` in `Client.java` (1000 ms).
+- E2E run: primary killed → detection ~1.9 s → failover ~46 ms →
+  interruption ~2.0 s → messages served by backup → both servers killed →
+  `SERVICE UNAVAILABLE` with periodic retries → backup restarted →
+  `SERVICE RESTORED` → messaging resumed. Metrics printed throughout.
+- Automated suite: 15/15 pass (see `./run.sh test`).
 
 ## Limitations
 
-- Single backup server; no failback, load balancing, or session
-  replication — a new connection means a fresh session.
-- Failover is client-initiated only; a dead client cannot fail over.
-- Detection latency is bounded by `MAX_RETRIES × (interval + timeout)`.
+- Application-level failover only: the client opens a **new** TCP connection;
+  no session state is migrated. Messages in flight during the switch are
+  lost (counted as failed, never silently duplicated).
+- Failback is opt-in (`failback.enabled=true`) and probe-based; default is
+  off, so the client stays on the backup after primary recovery.
+- Detection latency is bounded by `max.retries × (interval + timeout)`;
+  there is no zero-downtime guarantee.
+- Availability % is client-observed, not a server-side SLA measurement.
+- A single client connection is supported per client instance; the server
+  accepts many concurrent clients up to `server.max.connections`.

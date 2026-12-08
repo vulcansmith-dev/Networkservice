@@ -1,52 +1,47 @@
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Interactive failover client.
  *
- * Connects to the primary server (port 5000), exchanges messages typed in
- * the terminal, and runs a background heartbeat scheduler that detects
- * primary failure and switches automatically to the backup server
- * (port 6000). No restart is required after failover.
+ * Usage: java Client [propertiesFile]
  *
- * Commands:  "metrics"/"stats" prints statistics,  "quit"/"exit" ends client.
+ * Connects to the primary endpoint, exchanges MSG/ACK application messages
+ * typed in the terminal, and runs a background heartbeat scheduler that
+ * detects server failure and fails over automatically (optionally failing
+ * back if failback.enabled=true). No restart is required after failover.
+ *
+ * Commands: "metrics"/"stats" prints statistics, "status" prints state,
+ *           "quit"/"exit" ends the client.
  */
 public class Client {
 
-    private static final int HEARTBEAT_INTERVAL_MS = 1000;
-
     public static void main(String[] args) {
-        FailoverManager fm = new FailoverManager();
+        FailoverConfig config = args.length > 0
+                ? FailoverConfig.load(args[0])
+                : FailoverConfig.load();
+        Metrics metrics = new Metrics();
+        FailoverManager fm = new FailoverManager(config, metrics);
 
         System.out.println("=== Network Service Failover Client ===");
-        System.out.println("Connecting to PRIMARY server (127.0.0.1:5000) ...");
-
-        if (!fm.connectInitial()) {
-            System.out.println("[CLIENT] Primary unavailable at startup; will keep retrying in background.");
-        } else {
-            System.out.println("[CLIENT] Connected to " + fm.currentServerName()
-                    + ". Type messages below (\"metrics\" for stats, \"quit\" to exit).");
+        System.out.println("Endpoints (in failover order):");
+        for (int i = 0; i < config.endpoints.size(); i++) {
+            System.out.println("  [" + i + "] " + config.endpoints.get(i).label());
         }
+        System.out.println("Heartbeat every " + config.heartbeatIntervalMs + " ms,"
+                + " response timeout " + config.responseTimeoutMs + " ms,"
+                + " retries " + config.maxRetries
+                + (config.failbackEnabled ? ", failback ON" : ""));
 
-        // Background heartbeat / failover scheduler.
-        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "heartbeat-scheduler");
-            t.setDaemon(true);
-            return t;
-        });
-        scheduler.scheduleAtFixedRate(() -> {
-            try {
-                fm.heartbeatTick();
-            } catch (Exception e) {
-                System.out.println("[CLIENT] Heartbeat error: " + e.getMessage());
-            }
-        }, HEARTBEAT_INTERVAL_MS, HEARTBEAT_INTERVAL_MS, TimeUnit.MILLISECONDS);
+        if (!fm.start()) {
+            System.out.println("[CLIENT] No server reachable at startup;"
+                    + " will keep retrying in background.");
+        } else {
+            System.out.println("[CLIENT] Connected to " + fm.getCurrentEndpoint().label());
+        }
+        fm.startHeartbeatScheduler();
 
-        // Foreground: read user messages from the terminal.
         BufferedReader console = new BufferedReader(new InputStreamReader(System.in));
         try {
             String line;
@@ -59,26 +54,33 @@ public class Client {
                     break;
                 }
                 if (trimmed.equalsIgnoreCase("metrics") || trimmed.equalsIgnoreCase("stats")) {
-                    Metrics.printReport();
+                    metrics.printReport();
                     continue;
                 }
-                if (!fm.isServiceAvailable()) {
-                    System.out.println("[CLIENT] SERVICE UNAVAILABLE - message not sent. "
-                            + "Waiting for a server to come back ...");
-                    Metrics.messageFailed();
+                if (trimmed.equalsIgnoreCase("status")) {
+                    System.out.println("[CLIENT] State=" + fm.getState()
+                            + " current=" + (fm.getCurrentEndpoint() == null
+                                    ? "NONE" : fm.getCurrentEndpoint().label()));
                     continue;
                 }
-                String response = fm.sendMessage(trimmed);
-                if (response != null) {
-                    System.out.println("[SERVER " + fm.currentServerName() + "] " + response);
-                } else if (fm.isServiceAvailable()) {
-                    System.out.println("[CLIENT] No response from server (message may be retried after failover).");
+                if (!fm.isConnected()) {
+                    System.out.println("[CLIENT] SERVICE UNAVAILABLE (state=" + fm.getState()
+                            + ") - message not sent. Waiting for a server ...");
+                    continue;
+                }
+                Protocol.AckResult ack = fm.sendMessage(trimmed);
+                if (ack != null) {
+                    System.out.println("[SERVER " + ack.serverName + "] " + ack.payload);
+                } else if (fm.isConnected()) {
+                    System.out.println("[CLIENT] No valid response (message counted as failed;"
+                            + " not retried to avoid duplicates).");
                 }
             }
         } catch (IOException e) {
             System.out.println("[CLIENT] Console input error: " + e.getMessage());
         } finally {
-            scheduler.shutdownNow();
+            fm.shutdown();
+            metrics.printReport();
             System.out.println("[CLIENT] Goodbye.");
         }
     }
