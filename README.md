@@ -62,7 +62,7 @@ NetworkServiceFailover/
 │   └── Metrics.java            # counters, timers, availability
 ├── test/
 │   ├── TestRunner.java         # minimal test runner (no dependencies)
-│   └── FailoverTests.java      # 24 automated scenarios + fake servers
+│   └── FailoverTests.java      # 25 automated scenarios + fake servers
 ├── classes/                    # compiled output
 ├── run.sh / run.bat
 ├── failover.properties.example # copy to failover.properties to configure
@@ -107,9 +107,10 @@ configuration validation, server lifecycle races (shutdown during init /
 executor rejection), outage-metric consistency, payload preservation
 (spaces/empty/Unicode), strict boolean parsing for `failback.enabled`,
 and failback timing (total spans probe → validated install, not just the
-socket swap).
+socket swap), and interactive-client dispatch (empty/whitespace payloads
+sent verbatim, commands still recognized).
 
-Latest verified result: **24 passed, 0 failed**.
+Latest verified result: **25 passed, 0 failed**.
 
 ## Run — three terminals
 
@@ -119,8 +120,11 @@ Latest verified result: **24 passed, 0 failed**.
 | 2 | `./run.sh backup`  | Backup server (`server.1`, default `:6000`) |
 | 3 | `./run.sh client`  | Interactive client |
 
-Client commands: any text = application message, `metrics`/`stats` =
-statistics, `status` = connection state, `quit`/`exit` = leave.
+Client commands (matched on trimmed input): `metrics`/`stats` = statistics,
+`status` = connection state, `quit`/`exit` = leave. Any other line —
+including an empty line or a whitespace-only line — is sent verbatim as an
+application payload (empty payloads and leading/trailing spaces are
+preserved end-to-end).
 
 ## Simulate primary server failure
 
@@ -179,7 +183,7 @@ Separate measurements (all `System.nanoTime()`, client-observed):
   interruption ~2.0 s → messages served by backup → both servers killed →
   `SERVICE UNAVAILABLE` with periodic retries → backup restarted →
   `SERVICE RESTORED` → messaging resumed. Metrics printed throughout.
-- Automated suite: 24/24 pass (see `./run.sh test`).
+- Automated suite: 25/25 pass (see `./run.sh test`).
 - Failback E2E (with `failback.enabled=true`): primary killed → failover to
   backup → primary restarted → probe succeeds → `FAILBACK COMPLETE ->
   PRIMARY`, subsequent messages served by primary; backup connection

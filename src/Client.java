@@ -46,42 +46,8 @@ public class Client {
         try {
             String line;
             while ((line = console.readLine()) != null) {
-                String trimmed = line.trim();
-                if (trimmed.isEmpty()) {
-                    continue;
-                }
-                if (trimmed.equalsIgnoreCase("quit") || trimmed.equalsIgnoreCase("exit")) {
+                if (dispatchLine(line, fm, metrics)) {
                     break;
-                }
-                if (trimmed.equalsIgnoreCase("metrics") || trimmed.equalsIgnoreCase("stats")) {
-                    metrics.printReport();
-                    continue;
-                }
-                if (trimmed.equalsIgnoreCase("status")) {
-                    System.out.println("[CLIENT] State=" + fm.getState()
-                            + " current=" + (fm.getCurrentEndpoint() == null
-                                    ? "NONE" : fm.getCurrentEndpoint().label()));
-                    continue;
-                }
-                if (!fm.isConnected()) {
-                    System.out.println("[CLIENT] SERVICE UNAVAILABLE (state=" + fm.getState()
-                            + ") - message not sent. Waiting for a server ...");
-                    continue;
-                }
-                Protocol.AckResult ack;
-                try {
-                    // Send the raw line so leading/trailing spaces in the
-                    // payload survive end-to-end (Protocol preserves them).
-                    ack = fm.sendMessage(line);
-                } catch (IllegalArgumentException e) {
-                    System.out.println("[CLIENT] " + e.getMessage());
-                    continue;
-                }
-                if (ack != null) {
-                    System.out.println("[SERVER " + ack.serverName + "] " + ack.payload);
-                } else if (fm.isConnected()) {
-                    System.out.println("[CLIENT] No valid response (message counted as failed;"
-                            + " not retried to avoid duplicates).");
                 }
             }
         } catch (IOException e) {
@@ -91,5 +57,51 @@ public class Client {
             metrics.printReport();
             System.out.println("[CLIENT] Goodbye.");
         }
+    }
+
+    /**
+     * Handles one console input line. Commands are recognized on the
+     * TRIMMED text; everything else — including empty and whitespace-only
+     * lines — is sent verbatim as an application payload (the protocol
+     * supports empty payloads and preserves spaces).
+     *
+     * @return true if the client should quit.
+     */
+    static boolean dispatchLine(String line, FailoverManager fm, Metrics metrics) {
+        String trimmed = line.trim();
+        if (trimmed.equalsIgnoreCase("quit") || trimmed.equalsIgnoreCase("exit")) {
+            return true;
+        }
+        if (trimmed.equalsIgnoreCase("metrics") || trimmed.equalsIgnoreCase("stats")) {
+            metrics.printReport();
+            return false;
+        }
+        if (trimmed.equalsIgnoreCase("status")) {
+            System.out.println("[CLIENT] State=" + fm.getState()
+                    + " current=" + (fm.getCurrentEndpoint() == null
+                            ? "NONE" : fm.getCurrentEndpoint().label()));
+            return false;
+        }
+        if (!fm.isConnected()) {
+            System.out.println("[CLIENT] SERVICE UNAVAILABLE (state=" + fm.getState()
+                    + ") - message not sent. Waiting for a server ...");
+            return false;
+        }
+        Protocol.AckResult ack;
+        try {
+            // Send the raw line so leading/trailing spaces in the payload
+            // survive end-to-end (Protocol preserves them).
+            ack = fm.sendMessage(line);
+        } catch (IllegalArgumentException e) {
+            System.out.println("[CLIENT] " + e.getMessage());
+            return false;
+        }
+        if (ack != null) {
+            System.out.println("[SERVER " + ack.serverName + "] " + ack.payload);
+        } else if (fm.isConnected()) {
+            System.out.println("[CLIENT] No valid response (message counted as failed;"
+                    + " not retried to avoid duplicates).");
+        }
+        return false;
     }
 }

@@ -1,7 +1,9 @@
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -467,6 +469,7 @@ public class FailoverTests {
         TestRunner.add("22 payload preservation: spaces, empty, unicode", FailoverTests::t22);
         TestRunner.add("23 boolean config validation", FailoverTests::t23);
         TestRunner.add("24 failback timing metrics", FailoverTests::t24);
+        TestRunner.add("25 interactive client dispatch: empty/space payloads + commands", FailoverTests::t25);
     }
 
     static void t01() throws Exception {
@@ -1298,6 +1301,56 @@ public class FailoverTests {
             fm.shutdown();
         } finally {
             stopServer(b);
+        }
+    }
+
+    /**
+     * Client.dispatchLine: empty and whitespace-only input must be sent as
+     * payloads (not skipped, not treated as commands); commands are still
+     * recognized on the trimmed text.
+     */
+    static void t25() throws Exception {
+        ServiceServer p = startServer("PRIMARY");
+        try {
+            FailoverConfig cfg = clientConfig(false, ep(p, "PRIMARY"));
+            FailoverManager fm = new FailoverManager(cfg, new Metrics());
+            Metrics consoleMetrics = new Metrics();
+            check(fm.start(), "initial connect failed");
+
+            // Capture stdout to verify echoed payloads verbatim.
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            PrintStream oldOut = System.out;
+            System.setOut(new PrintStream(buf, true, "UTF-8"));
+            boolean quit;
+            try {
+                check(!Client.dispatchLine("", fm, consoleMetrics), "empty line -> quit?");
+                check(!Client.dispatchLine("   ", fm, consoleMetrics), "spaces line -> quit?");
+                check(!Client.dispatchLine("  hi  ", fm, consoleMetrics), "spaced line -> quit?");
+                check(!Client.dispatchLine(" status ", fm, consoleMetrics), "status -> quit?");
+                check(!Client.dispatchLine("METRICS", fm, consoleMetrics), "metrics -> quit?");
+                quit = Client.dispatchLine("  quit  ", fm, consoleMetrics);
+                check(Client.dispatchLine("exit", fm, consoleMetrics), "exit should quit");
+            } finally {
+                System.setOut(oldOut);
+            }
+            check(quit, "'  quit  ' did not quit");
+
+            String out = buf.toString("UTF-8");
+            // Empty payload echoes as "[SERVER PRIMARY] " + "".
+            check(out.contains("[SERVER PRIMARY] \n"), "empty payload not echoed");
+            // Whitespace-only payload "   " echoes with its spaces intact.
+            check(out.contains("[SERVER PRIMARY]    \n"), "spaces payload not preserved");
+            // Leading/trailing spaces preserved: "  hi  " -> "]   hi  ".
+            check(out.contains("[SERVER PRIMARY]   hi  \n"), "spaced payload corrupted");
+            check(out.contains("CONNECTED_PRIMARY"), "status command not handled");
+            check(out.contains("COMMUNICATION & FAILOVER METRICS"), "metrics command not handled");
+
+            // Three real payloads were sent (empty, spaces, spaced).
+            check(fm.getMetrics().appOk() == 3,
+                    "appOk=" + fm.getMetrics().appOk() + " (expected 3 payloads)");
+            fm.shutdown();
+        } finally {
+            stopServer(p);
         }
     }
 }
