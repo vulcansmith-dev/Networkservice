@@ -182,7 +182,18 @@ public class FailoverConfig {
 
     private static boolean getBool(java.util.function.Function<String, String> get, String key, boolean def) {
         String v = get.apply(key);
-        return v != null ? Boolean.parseBoolean(v.trim()) : def;
+        if (v == null) {
+            return def;
+        }
+        String t = v.trim();
+        if (t.equalsIgnoreCase("true")) {
+            return true;
+        }
+        if (t.equalsIgnoreCase("false")) {
+            return false;
+        }
+        throw new IllegalArgumentException(
+                key + " must be 'true' or 'false' (case-insensitive), got '" + v + "'");
     }
 
     /** Highest server.N index mentioned in file or system properties (-1 if none). */

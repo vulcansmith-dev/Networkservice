@@ -44,14 +44,16 @@ public final class Protocol {
                     : "-";
             return "HEARTBEAT_OK " + serverName + " " + seq;
         }
-        if (trimmed.startsWith("MSG ")) {
-            // Format: MSG <id> <payload...>
-            int sp = trimmed.indexOf(' ', 4);
+        if (line.startsWith("MSG ")) {
+            // Format: MSG <id> <payload...>. The payload is EVERYTHING after
+            // the second space, preserved byte-for-byte (leading/trailing
+            // spaces kept, empty payload allowed as "MSG <id> ").
+            int sp = line.indexOf(' ', 4);
             if (sp < 0) {
                 return "ERR malformed MSG";
             }
-            String id = trimmed.substring(4, sp);
-            String payload = trimmed.substring(sp + 1);
+            String id = line.substring(4, sp);
+            String payload = line.substring(sp + 1);
             return "ACK " + id + " " + serverName + " " + payload;
         }
         return "ERR unknown command";
@@ -71,21 +73,19 @@ public final class Protocol {
 
     /**
      * Parses "ACK <id> <serverName> <payload...>".
-     * Returns the payload, or null if the line is not an ACK for expectedId.
+     * The payload is everything after the second space and is preserved
+     * exactly (leading/trailing spaces kept; may be empty). Returns the
+     * result, or null if the line is not an ACK for expectedId.
      */
     public static AckResult parseAck(String line, long expectedId) {
-        if (line == null) {
+        if (line == null || !line.startsWith("ACK ")) {
             return null;
         }
-        String trimmed = line.trim();
-        if (!trimmed.startsWith("ACK ")) {
-            return null;
-        }
-        int sp1 = trimmed.indexOf(' ', 4);
+        int sp1 = line.indexOf(' ', 4);
         if (sp1 < 0) {
             return null;
         }
-        String idStr = trimmed.substring(4, sp1);
+        String idStr = line.substring(4, sp1);
         long id;
         try {
             id = Long.parseLong(idStr);
@@ -95,12 +95,13 @@ public final class Protocol {
         if (id != expectedId) {
             return null;
         }
-        int sp2 = trimmed.indexOf(' ', sp1 + 1);
+        int sp2 = line.indexOf(' ', sp1 + 1);
         if (sp2 < 0) {
-            return new AckResult("", "");
+            // "ACK <id> <serverName>" with no payload field at all.
+            return new AckResult(line.substring(sp1 + 1), "");
         }
-        String serverName = trimmed.substring(sp1 + 1, sp2);
-        String payload = trimmed.substring(sp2 + 1);
+        String serverName = line.substring(sp1 + 1, sp2);
+        String payload = line.substring(sp2 + 1);
         return new AckResult(serverName, payload);
     }
 

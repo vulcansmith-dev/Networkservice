@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.LongAdder;
  *   handshake    - heartbeat round-trip used to validate a fresh connection
  *   detection    - first failed heartbeat -> retry threshold reached
  *   failover     - start of endpoint switch -> connected (or all-down result)
+ *   failback     - failback probe start -> validated primary installed
  *   interruption - first observed failure -> service restored (client view)
  *   unavailable  - time accumulated in SERVICE_UNAVAILABLE state
  *   recovery     - entry into SERVICE_UNAVAILABLE -> successful reconnect
@@ -48,6 +49,10 @@ public class Metrics {
             return c == 0 ? -1 : (sumNanos.sum() / (double) c) / 1_000_000.0;
         }
 
+        double lastMillis() {
+            return lastNanos < 0 ? -1 : lastNanos / 1_000_000.0;
+        }
+
         String avgStr() {
             return count.get() == 0 ? "n/a" : String.format("%.3f ms", avgMillis());
         }
@@ -61,6 +66,7 @@ public class Metrics {
     private final Timer handshakeTimer = new Timer();
     private final Timer detectionTimer = new Timer();
     private final Timer failoverTimer = new Timer();
+    private final Timer failbackTimer = new Timer();
     private final Timer interruptionTimer = new Timer();
     private final Timer unavailableTimer = new Timer();
     private final Timer recoveryTimer = new Timer();
@@ -83,6 +89,7 @@ public class Metrics {
     public void recordHandshake(long nanos) { handshakeTimer.record(nanos); }
     public void recordDetection(long nanos) { detectionTimer.record(nanos); }
     public void recordFailover(long nanos) { failoverTimer.record(nanos); }
+    public void recordFailback(long nanos) { failbackTimer.record(nanos); }
     public void recordInterruption(long nanos) { interruptionTimer.record(nanos); }
     public void recordRecovery(long nanos) { recoveryTimer.record(nanos); }
 
@@ -119,6 +126,10 @@ public class Metrics {
     public long handshakeSamples() { return handshakeTimer.count.get(); }
     public long detectionSamples() { return detectionTimer.count.get(); }
     public long failoverSamples() { return failoverTimer.count.get(); }
+    public long failbackSamples() { return failbackTimer.count.get(); }
+    public double connectLastMillis() { return connectTimer.lastMillis(); }
+    public double handshakeLastMillis() { return handshakeTimer.lastMillis(); }
+    public double failbackLastMillis() { return failbackTimer.lastMillis(); }
     public long interruptionSamples() { return interruptionTimer.count.get(); }
     public long unavailableSamples() { return unavailableTimer.count.get(); }
     public long recoverySamples() { return recoveryTimer.count.get(); }
@@ -152,6 +163,7 @@ public class Metrics {
         System.out.println("Handshake time     (avg/last): " + handshakeTimer.avgStr() + " / " + handshakeTimer.lastStr());
         System.out.println("Detection time     (avg/last): " + detectionTimer.avgStr() + " / " + detectionTimer.lastStr());
         System.out.println("Failover time      (avg/last): " + failoverTimer.avgStr() + " / " + failoverTimer.lastStr());
+        System.out.println("Failback time      (avg/last): " + failbackTimer.avgStr() + " / " + failbackTimer.lastStr());
         System.out.println("Interruption time  (avg/last): " + interruptionTimer.avgStr() + " / " + interruptionTimer.lastStr());
         System.out.println("Unavailable time   (avg/last): " + unavailableTimer.avgStr() + " / " + unavailableTimer.lastStr());
         System.out.println("Recovery time      (avg/last): " + recoveryTimer.avgStr() + " / " + recoveryTimer.lastStr());

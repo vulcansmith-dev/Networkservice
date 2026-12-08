@@ -70,7 +70,9 @@ public class Client {
                 }
                 Protocol.AckResult ack;
                 try {
-                    ack = fm.sendMessage(trimmed);
+                    // Send the raw line so leading/trailing spaces in the
+                    // payload survive end-to-end (Protocol preserves them).
+                    ack = fm.sendMessage(line);
                 } catch (IllegalArgumentException e) {
                     System.out.println("[CLIENT] " + e.getMessage());
                     continue;

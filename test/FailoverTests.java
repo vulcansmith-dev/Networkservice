@@ -464,6 +464,9 @@ public class FailoverTests {
         TestRunner.add("19 configuration validation fails fast", FailoverTests::t19);
         TestRunner.add("20 server lifecycle races (shutdown init/active)", FailoverTests::t20);
         TestRunner.add("21 outage metrics consistency from initial failure", FailoverTests::t21);
+        TestRunner.add("22 payload preservation: spaces, empty, unicode", FailoverTests::t22);
+        TestRunner.add("23 boolean config validation", FailoverTests::t23);
+        TestRunner.add("24 failback timing metrics", FailoverTests::t24);
     }
 
     static void t01() throws Exception {
@@ -1179,6 +1182,122 @@ public class FailoverTests {
     private static int freePort() throws IOException {
         try (ServerSocket s = new ServerSocket(0)) {
             return s.getLocalPort();
+        }
+    }
+
+    // ---------- final-correction regression tests ----------
+
+    /**
+     * Payloads must round-trip byte-for-byte: leading/trailing spaces,
+     * empty payloads and Unicode. Exercises both Protocol.respond()/
+     * parseAck() directly and the full client->server path.
+     */
+    static void t22() throws Exception {
+        // Direct protocol checks.
+        String ackLine = Protocol.respond("MSG 7   spaced out  ", "S");
+        Protocol.AckResult direct = Protocol.parseAck(ackLine, 7);
+        check(direct != null, "direct parseAck failed");
+        check(direct.payload.equals("  spaced out  "),
+                "payload not preserved: '" + direct.payload + "'");
+        check(direct.serverName.equals("S"), "serverName=" + direct.serverName);
+
+        String emptyAck = Protocol.respond("MSG 8 ", "S");
+        Protocol.AckResult empty = Protocol.parseAck(emptyAck, 8);
+        check(empty != null && empty.payload.equals(""),
+                "empty payload round-trip failed: " + (empty == null ? "null" : "'" + empty.payload + "'"));
+
+        ServiceServer p = startServer("PRIMARY");
+        try {
+            FailoverConfig cfg = clientConfig(false, ep(p, "PRIMARY"));
+            FailoverManager fm = new FailoverManager(cfg, new Metrics());
+            check(fm.start(), "initial connect failed");
+
+            String[] payloads = {
+                "  leading spaces",
+                "trailing spaces  ",
+                "  both ends  ",
+                "",
+                "   ",
+                "héllo →  wörld ✓  ",
+                "tab\there",
+            };
+            for (String payload : payloads) {
+                Protocol.AckResult ack = fm.sendMessage(payload);
+                check(ack != null, "send failed for payload '" + payload + "'");
+                check(ack.payload.equals(payload),
+                        "payload corrupted: sent '" + payload + "' got '" + ack.payload + "'");
+            }
+            fm.shutdown();
+        } finally {
+            stopServer(p);
+        }
+    }
+
+    /** failback.enabled accepts only true/false (case-insensitive). */
+    static void t23() {
+        for (String v : new String[]{"true", "false", "TRUE", "False", "TrUe"}) {
+            Properties p = new Properties();
+            p.setProperty("server.0.port", "5000");
+            p.setProperty("failback.enabled", v);
+            FailoverConfig cfg = FailoverConfig.fromProperties(p);
+            check(cfg.failbackEnabled == Boolean.parseBoolean(v.toLowerCase()),
+                    "failback.enabled=" + v + " parsed wrong");
+        }
+        for (String v : new String[]{"yes", "1", "on", "", "enabled", "2"}) {
+            Properties p = new Properties();
+            p.setProperty("server.0.port", "5000");
+            p.setProperty("failback.enabled", v);
+            try {
+                FailoverConfig.fromProperties(p);
+                throw new AssertionError("failback.enabled=" + v + " accepted");
+            } catch (IllegalArgumentException e) {
+                check(e.getMessage() != null && e.getMessage().contains("failback.enabled"),
+                        "error missing property name: " + e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Failback timing: the total must span probe -> validated install and
+     * must exceed the separately-recorded connect+handshake of the
+     * replacement connection (i.e. it is not just socket-swap time).
+     */
+    static void t24() throws Exception {
+        ServiceServer p = startServer("PRIMARY");
+        ServiceServer b = startServer("BACKUP-1");
+        int pPort = p.getPort();
+        try {
+            FailoverConfig cfg = clientConfig(true, ep(p, "PRIMARY"), ep(b, "BACKUP-1"));
+            Metrics metrics = new Metrics();
+            FailoverManager fm = new FailoverManager(cfg, metrics);
+            fm.start();
+            stopServer(p);
+            awaitConnectedToOther(fm, pPort, 10000);
+            check(metrics.failoverSamples() == 1, "failoverSamples=" + metrics.failoverSamples());
+
+            ServiceServer p2 = restartServer("PRIMARY", pPort);
+            try {
+                awaitCondition(fm, () -> fm.getState() == ConnectionState.CONNECTED_PRIMARY,
+                        20000, "failback to primary");
+            } finally {
+                stopServer(p2);
+            }
+
+            check(metrics.failbackSamples() == 1,
+                    "failbackSamples=" + metrics.failbackSamples());
+            double failbackMs = metrics.failbackLastMillis();
+            check(failbackMs > 0, "failback time not recorded");
+            // Total includes the probe round-trip plus connect+handshake,
+            // so it must exceed the replacement handshake alone.
+            check(failbackMs > metrics.handshakeLastMillis(),
+                    "failback time (" + failbackMs + ") <= handshake ("
+                            + metrics.handshakeLastMillis() + ") - swap-only bug?");
+            // Failback must not be double-counted as a failover event.
+            check(metrics.failoverSamples() == 1,
+                    "failback inflated failoverSamples=" + metrics.failoverSamples());
+            fm.shutdown();
+        } finally {
+            stopServer(b);
         }
     }
 }

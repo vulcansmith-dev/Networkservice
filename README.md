@@ -21,7 +21,10 @@ Client ──TCP──> PRIMARY (server.0, default :5000)
   SERVICE_UNAVAILABLE → CONNECTING → CONNECTED_*`.
 - **Wire protocol** (`Protocol`), line-based UTF-8 text (payloads may not
   contain CR/LF — they would corrupt the line framing and are rejected
-  client-side):
+  client-side). Payloads are preserved **byte-for-byte**: everything after
+  the `MSG <id> ` / `ACK <id> <server> ` prefix is echoed verbatim, so
+  leading/trailing spaces, empty payloads and Unicode survive the round
+  trip. `Client` sends the raw input line for the same reason.
   - `HEARTBEAT <seq>` → `HEARTBEAT_OK <serverName> <seq>`
   - `MSG <id> <payload>` → `ACK <id> <serverName> <payload>`
   - IDs/sequence numbers let the client detect stale, duplicated or invalid
@@ -59,7 +62,7 @@ NetworkServiceFailover/
 │   └── Metrics.java            # counters, timers, availability
 ├── test/
 │   ├── TestRunner.java         # minimal test runner (no dependencies)
-│   └── FailoverTests.java      # 21 automated scenarios + fake servers
+│   └── FailoverTests.java      # 24 automated scenarios + fake servers
 ├── classes/                    # compiled output
 ├── run.sh / run.bat
 ├── failover.properties.example # copy to failover.properties to configure
@@ -101,9 +104,12 @@ shutdown mid-session, opt-in failback, safe failback (probe succeeds but the
 replacement connection fails → client stays on backup), strict response
 deadlines across stale replies, UTF-8 payloads and newline rejection,
 configuration validation, server lifecycle races (shutdown during init /
-executor rejection), and outage-metric consistency.
+executor rejection), outage-metric consistency, payload preservation
+(spaces/empty/Unicode), strict boolean parsing for `failback.enabled`,
+and failback timing (total spans probe → validated install, not just the
+socket swap).
 
-Latest verified result: **21 passed, 0 failed**.
+Latest verified result: **24 passed, 0 failed**.
 
 ## Run — three terminals
 
@@ -147,7 +153,8 @@ defaults. Key settings:
 
 Configuration is validated strictly: port values must be 1–65535, every
 numeric setting (timeouts, intervals, retries, thread and connection
-limits) must be a positive integer, and endpoint indexes must be contiguous
+limits) must be a positive integer, `failback.enabled` accepts only
+`true`/`false` (case-insensitive), and endpoint indexes must be contiguous
 (`server.0`, `server.1`, … with no gaps). Invalid values abort startup with
 a property-specific `IllegalArgumentException`.
 
@@ -159,7 +166,8 @@ Separate measurements (all `System.nanoTime()`, client-observed):
 - heartbeats succeeded / failed
 - connect attempts / successes + connect duration (avg/last)
 - handshake duration, failure detection duration
-- failover duration, client-observed interruption duration
+- failover duration, failback duration (probe → validated install),
+  client-observed interruption duration
 - time in `SERVICE_UNAVAILABLE`, recovery duration
 - **client-observed availability %** — fraction of wall-clock time the
   client considered itself connected. This is *not* an independent
@@ -171,7 +179,7 @@ Separate measurements (all `System.nanoTime()`, client-observed):
   interruption ~2.0 s → messages served by backup → both servers killed →
   `SERVICE UNAVAILABLE` with periodic retries → backup restarted →
   `SERVICE RESTORED` → messaging resumed. Metrics printed throughout.
-- Automated suite: 21/21 pass (see `./run.sh test`).
+- Automated suite: 24/24 pass (see `./run.sh test`).
 - Failback E2E (with `failback.enabled=true`): primary killed → failover to
   backup → primary restarted → probe succeeds → `FAILBACK COMPLETE ->
   PRIMARY`, subsequent messages served by primary; backup connection

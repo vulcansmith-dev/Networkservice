@@ -390,6 +390,10 @@ public class FailoverManager {
         }
         lastFailbackProbeNanos = now;
         Endpoint primary = config.primary();
+        // Total failback time starts BEFORE the health probe and ends only
+        // after the validated primary connection is installed. TCP connect
+        // and handshake remain separately recorded inside openConnection().
+        long failbackStart = System.nanoTime();
         if (!probeEndpoint(primary)) {
             return;
         }
@@ -407,10 +411,11 @@ public class FailoverManager {
                         + " became unavailable; staying on " + current.label());
                 return;
             }
-            long failoverStart = System.nanoTime();
             installConnection(pending);   // closes the backup socket under ioLock
             onConnected(primary);          // CONNECTED_BACKUP -> CONNECTED_PRIMARY
-            metrics.recordFailover(System.nanoTime() - failoverStart);
+            // Includes probe + connect + handshake + swap; the swap itself is
+            // not reported as the total.
+            metrics.recordFailback(System.nanoTime() - failbackStart);
             System.out.println("[CLIENT] FAILBACK COMPLETE -> " + primary.label());
         } finally {
             failoverRunning.set(false);
