@@ -2,10 +2,12 @@ import java.io.BufferedReader;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executors;
@@ -105,10 +107,7 @@ public class FailoverManager {
                 return true;
             }
         }
-        transition(ConnectionState.SERVICE_UNAVAILABLE);
-        unavailableSinceNanos = System.nanoTime();
-        outageStartNanos = System.nanoTime();
-        System.out.println("[CLIENT] No endpoint reachable at startup.");
+        enterServiceUnavailable("no endpoint reachable at startup.");
         return false;
     }
 
@@ -159,6 +158,13 @@ public class FailoverManager {
      *         already have processed it.
      */
     public Protocol.AckResult sendMessage(String payload) {
+        // Line-based protocol: reject payloads that would break framing.
+        // (Protocol.message enforces the same rule; checked early here so
+        // the failure is a usage error, not a network failure.)
+        if (payload.indexOf('\n') >= 0 || payload.indexOf('\r') >= 0) {
+            throw new IllegalArgumentException(
+                    "payload must not contain CR or LF (line-based protocol)");
+        }
         if (!isConnected()) {
             metrics.appRequestFailed();
             return null;
@@ -296,10 +302,7 @@ public class FailoverManager {
                         + " (failover " + String.format("%.1f", (System.nanoTime() - failoverStart) / 1e6)
                         + " ms, interruption " + String.format("%.1f", interruption / 1e6) + " ms)");
             } else {
-                transition(ConnectionState.SERVICE_UNAVAILABLE);
-                unavailableSinceNanos = System.nanoTime();
-                System.out.println("[CLIENT] SERVICE UNAVAILABLE - no endpoint reachable."
-                        + " Retrying periodically.");
+                enterServiceUnavailable("no endpoint reachable. Retrying periodically.");
             }
         } finally {
             failoverRunning.set(false);
@@ -337,15 +340,29 @@ public class FailoverManager {
                 }
                 System.out.println("[CLIENT] SERVICE RESTORED -> " + connected.label());
             } else {
-                transition(ConnectionState.SERVICE_UNAVAILABLE);
-                if (unavailableSinceNanos < 0) {
-                    unavailableSinceNanos = System.nanoTime();
-                }
-                System.out.println("[CLIENT] SERVICE UNAVAILABLE - all endpoints unreachable.");
+                enterServiceUnavailable("all endpoints unreachable.");
             }
         } finally {
             failoverRunning.set(false);
         }
+    }
+
+    /**
+     * Single consistent entry point into SERVICE_UNAVAILABLE: initializes
+     * the outage timestamps (first failure / unavailable-since) exactly
+     * once so interruption, unavailable-time and recovery metrics are
+     * never missing or reset by repeated failed attempts.
+     */
+    private void enterServiceUnavailable(String detail) {
+        long now = System.nanoTime();
+        if (outageStartNanos < 0) {
+            outageStartNanos = now;
+        }
+        if (unavailableSinceNanos < 0) {
+            unavailableSinceNanos = now;
+        }
+        transition(ConnectionState.SERVICE_UNAVAILABLE);
+        System.out.println("[CLIENT] SERVICE UNAVAILABLE - " + detail);
     }
 
     /** Endpoints to try, in order, starting after the current index (wraps). */
@@ -373,32 +390,60 @@ public class FailoverManager {
         }
         lastFailbackProbeNanos = now;
         Endpoint primary = config.primary();
-        if (probeEndpoint(primary)) {
-            System.out.println("[CLIENT] Primary " + primary.label()
-                    + " healthy again; failing back.");
-            if (failoverRunning.compareAndSet(false, true)) {
-                try {
-                    long failoverStart = System.nanoTime();
-                    transition(ConnectionState.FAILING_OVER);
-                    closeConnection();
-                    if (tryConnect(primary)) {
-                        onConnected(primary);
-                        metrics.recordFailover(System.nanoTime() - failoverStart);
-                        System.out.println("[CLIENT] FAILBACK COMPLETE -> " + primary.label());
-                    } else {
-                        transition(ConnectionState.SERVICE_UNAVAILABLE);
-                    }
-                } finally {
-                    failoverRunning.set(false);
-                }
+        if (!probeEndpoint(primary)) {
+            return;
+        }
+        if (!failoverRunning.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            // Establish AND validate the replacement connection BEFORE
+            // touching the working backup connection. If the primary dies
+            // between probe and connect, openConnection returns null and we
+            // simply stay CONNECTED_BACKUP.
+            PendingConnection pending = openConnection(primary);
+            if (pending == null) {
+                System.out.println("[CLIENT] Failback aborted: " + primary.label()
+                        + " became unavailable; staying on " + current.label());
+                return;
             }
+            long failoverStart = System.nanoTime();
+            installConnection(pending);   // closes the backup socket under ioLock
+            onConnected(primary);          // CONNECTED_BACKUP -> CONNECTED_PRIMARY
+            metrics.recordFailover(System.nanoTime() - failoverStart);
+            System.out.println("[CLIENT] FAILBACK COMPLETE -> " + primary.label());
+        } finally {
+            failoverRunning.set(false);
         }
     }
 
     // ---------------- connection primitives ----------------
 
-    /** TCP connect + heartbeat handshake. On success installs the streams. */
-    private boolean tryConnect(Endpoint e) {
+    /**
+     * A fully validated connection (TCP connect + heartbeat handshake)
+     * that has NOT yet been installed as the active connection. Used by
+     * failback so the working backup connection is only replaced after the
+     * primary connection is proven good.
+     */
+    private static class PendingConnection {
+        final Socket socket;
+        final BufferedReader in;
+        final PrintWriter out;
+        final Endpoint endpoint;
+
+        PendingConnection(Socket socket, BufferedReader in, PrintWriter out, Endpoint endpoint) {
+            this.socket = socket;
+            this.in = in;
+            this.out = out;
+            this.endpoint = endpoint;
+        }
+    }
+
+    /**
+     * Connects and handshakes with an endpoint WITHOUT touching the active
+     * connection. Returns null on any failure (socket is closed).
+     */
+    private PendingConnection openConnection(Endpoint e) {
         metrics.connectAttempted();
         long connectStart = System.nanoTime();
         Socket s;
@@ -410,7 +455,7 @@ public class FailoverManager {
         } catch (IOException ex) {
             metrics.recordConnect(System.nanoTime() - connectStart);
             System.out.println("[CLIENT] Cannot connect to " + e.label() + ": " + ex.getMessage());
-            return false;
+            return null;
         }
         metrics.recordConnect(System.nanoTime() - connectStart);
 
@@ -420,32 +465,59 @@ public class FailoverManager {
         if (!ok) {
             closeQuietly(s);
             System.out.println("[CLIENT] Handshake failed with " + e.label());
-            return false;
+            return null;
         }
 
-        synchronized (ioLock) {
-            // If a failover is swapping connections this method is only
-            // called with ioLock NOT held; install atomically under the lock.
-            try {
-                in = new BufferedReader(new InputStreamReader(s.getInputStream()));
-                out = new PrintWriter(s.getOutputStream(), true);
-            } catch (IOException ex) {
-                closeQuietly(s);
-                return false;
-            }
-            socket = s;
+        try {
+            BufferedReader r = new BufferedReader(
+                    new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+            PrintWriter w = new PrintWriter(
+                    new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8), true);
+            metrics.connectSucceeded();
+            System.out.println("[CLIENT] Connection to " + e.label() + " established and validated");
+            return new PendingConnection(s, r, w, e);
+        } catch (IOException ex) {
+            closeQuietly(s);
+            return null;
         }
-        metrics.connectSucceeded();
-        System.out.println("[CLIENT] Connected to " + e.label());
+    }
+
+    /**
+     * Atomically swaps the active connection to a validated pending one.
+     * The previous socket is closed under ioLock so in-flight senders never
+     * write to a dead connection.
+     */
+    private void installConnection(PendingConnection c) {
+        synchronized (ioLock) {
+            Socket old = socket;
+            socket = c.socket;
+            in = c.in;
+            out = c.out;
+            current = c.endpoint;
+            if (old != null) {
+                closeQuietly(old);
+            }
+        }
+    }
+
+    /** Connect + handshake + install. Used when the old connection is already dead. */
+    private boolean tryConnect(Endpoint e) {
+        PendingConnection c = openConnection(e);
+        if (c == null) {
+            return false;
+        }
+        installConnection(c);
         return true;
     }
 
-    /** Validates a fresh socket with a heartbeat round-trip, then closes it. */
+    /** Validates a fresh socket with a heartbeat round-trip (UTF-8). */
     private boolean handshake(Socket s, Endpoint e) {
         long seq = heartbeatSeq.incrementAndGet();
         try {
-            PrintWriter w = new PrintWriter(s.getOutputStream(), true);
-            BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream()));
+            PrintWriter w = new PrintWriter(
+                    new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8), true);
+            BufferedReader r = new BufferedReader(
+                    new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
             w.println(Protocol.heartbeat(seq));
             w.flush();
             if (w.checkError()) {
@@ -492,7 +564,14 @@ public class FailoverManager {
             if (remainingMs <= 0) {
                 throw new SocketTimeoutException("response timeout");
             }
-            // SO_TIMEOUT bounds each read; the deadline bounds the whole exchange.
+            // Bound EACH blocking read by the REMAINING deadline, not the
+            // full socket timeout, so stale responses cannot extend the
+            // overall request deadline. ioLock is held, so `socket` is the
+            // connection these streams belong to.
+            Socket s = socket;
+            if (s != null) {
+                s.setSoTimeout((int) Math.min(remainingMs, Integer.MAX_VALUE));
+            }
             String line = in.readLine();
             if (line == null) {
                 throw new EOFException("connection closed by server");
@@ -529,6 +608,10 @@ public class FailoverManager {
             metrics.noteServiceLost();
         } else if (!wasConnected && isConnected) {
             metrics.noteServiceRestored();
+        } else if (next == ConnectionState.SERVICE_UNAVAILABLE) {
+            // Covers downtime that began before any connection existed
+            // (e.g. initial connect failure). Idempotent.
+            metrics.noteServiceLost();
         }
         System.out.println("[CLIENT] State: " + prev + " -> " + next
                 + (current != null ? " (" + current.label() + ")" : ""));

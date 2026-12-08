@@ -1,10 +1,12 @@
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Set;
@@ -97,18 +99,33 @@ public class ServiceServer {
         if (consoleWatcher) {
             startConsoleWatcher();
         }
-        try {
-            serverSocket = new ServerSocket(port);
-            boundPort = serverSocket.getLocalPort();
-            pool = Executors.newFixedThreadPool(workerThreads, r -> {
-                Thread t = new Thread(r, name.toLowerCase() + "-worker");
-                t.setDaemon(true);
-                return t;
-            });
-            connectionPermits = new Semaphore(maxConnections);
-        } catch (IOException e) {
-            error("Cannot bind port " + port + ": " + e.getMessage());
-            throw new IllegalStateException("Cannot bind port " + port, e);
+        // Synchronized with shutdown(): if shutdown() runs during init it
+        // either completes first (running==false -> we clean up below) or
+        // blocks until init finishes and then closes everything itself.
+        synchronized (this) {
+            try {
+                serverSocket = new ServerSocket(port);
+                boundPort = serverSocket.getLocalPort();
+                pool = Executors.newFixedThreadPool(workerThreads, r -> {
+                    Thread t = new Thread(r, name.toLowerCase() + "-worker");
+                    t.setDaemon(true);
+                    return t;
+                });
+                connectionPermits = new Semaphore(maxConnections);
+            } catch (IOException e) {
+                error("Cannot bind port " + port + ": " + e.getMessage());
+                throw new IllegalStateException("Cannot bind port " + port, e);
+            }
+            if (!running) {
+                // shutdown() was requested while we were initializing.
+                try {
+                    serverSocket.close();
+                } catch (IOException ignored) {
+                }
+                pool.shutdown();
+                info("Startup aborted by shutdown request.");
+                return;
+            }
         }
         info("Listening on port " + boundPort
                 + " (workers=" + workerThreads + ", maxConn=" + maxConnections + ")");
@@ -126,7 +143,16 @@ public class ServiceServer {
                 connectionsAccepted.incrementAndGet();
                 liveClients.add(client);
                 info("Client connected: " + peer(client));
-                pool.submit(() -> handleClient(client));
+                try {
+                    pool.submit(() -> handleClient(client));
+                } catch (java.util.concurrent.RejectedExecutionException e) {
+                    // Shutdown raced with accept: release resources cleanly.
+                    liveClients.remove(client);
+                    connectionPermits.release();
+                    connectionsRejected.incrementAndGet();
+                    warn("Worker pool shutting down; rejecting " + peer(client));
+                    closeQuietly(client);
+                }
             } catch (IOException e) {
                 if (running) {
                     error("Accept error: " + e.getMessage());
@@ -161,8 +187,10 @@ public class ServiceServer {
     private void handleClient(Socket client) {
         String peer = peer(client);
         try {
-            try (BufferedReader in = new BufferedReader(new InputStreamReader(client.getInputStream()));
-                 PrintWriter out = new PrintWriter(client.getOutputStream(), true)) {
+            try (BufferedReader in = new BufferedReader(
+                        new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
+                 PrintWriter out = new PrintWriter(
+                        new OutputStreamWriter(client.getOutputStream(), StandardCharsets.UTF_8), true)) {
                 client.setSoTimeout(idleTimeoutMs);
 
                 String line;

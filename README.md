@@ -19,12 +19,16 @@ Client ──TCP──> PRIMARY (server.0, default :5000)
 - **Explicit state machine** (`ConnectionState`): `DISCONNECTED → CONNECTING →
   CONNECTED_PRIMARY / CONNECTED_BACKUP → FAILING_OVER → CONNECTED_* |
   SERVICE_UNAVAILABLE → CONNECTING → CONNECTED_*`.
-- **Wire protocol** (`Protocol`), line-based text:
+- **Wire protocol** (`Protocol`), line-based UTF-8 text (payloads may not
+  contain CR/LF — they would corrupt the line framing and are rejected
+  client-side):
   - `HEARTBEAT <seq>` → `HEARTBEAT_OK <serverName> <seq>`
   - `MSG <id> <payload>` → `ACK <id> <serverName> <payload>`
   - IDs/sequence numbers let the client detect stale, duplicated or invalid
     responses; ambiguous message failures are counted but **never retried**
-    (the server may already have processed them).
+    (the server may already have processed them). All reads share one
+    absolute deadline — stale/garbage lines cannot extend a request beyond
+    `response.timeout.ms`.
 - **Concurrency**: `heartbeatTick()` is synchronized (heartbeats, failover and
   reconnect can never overlap); all socket I/O is serialized on `ioLock`;
   state transitions are atomic with respect to connection swaps.
@@ -55,7 +59,7 @@ NetworkServiceFailover/
 │   └── Metrics.java            # counters, timers, availability
 ├── test/
 │   ├── TestRunner.java         # minimal test runner (no dependencies)
-│   └── FailoverTests.java      # 15 automated scenarios + fake servers
+│   └── FailoverTests.java      # 21 automated scenarios + fake servers
 ├── classes/                    # compiled output
 ├── run.sh / run.bat
 ├── failover.properties.example # copy to failover.properties to configure
@@ -89,13 +93,17 @@ javac -d classes src/*.java
 ```
 
 The suite binds ephemeral ports and drives `heartbeatTick()` directly, so it
-runs in ~4 s. It covers: normal operation, primary failure, backup activation,
-backup failure → next backup, both servers down, primary/backup recovery,
-invalid heartbeat responses, connect timeout, connection reset, 80 concurrent
-messages, repeated failovers, shutdown during failover, server shutdown
-mid-session, and opt-in failback.
+runs in a few seconds. It covers: normal operation, primary failure, backup
+activation, backup failure → next backup, both servers down, primary/backup
+recovery, invalid heartbeat responses, connect timeout, connection reset, 80
+concurrent messages, repeated failovers, shutdown during failover, server
+shutdown mid-session, opt-in failback, safe failback (probe succeeds but the
+replacement connection fails → client stays on backup), strict response
+deadlines across stale replies, UTF-8 payloads and newline rejection,
+configuration validation, server lifecycle races (shutdown during init /
+executor rejection), and outage-metric consistency.
 
-Latest verified result: **15 passed, 0 failed**.
+Latest verified result: **21 passed, 0 failed**.
 
 ## Run — three terminals
 
@@ -137,6 +145,12 @@ defaults. Key settings:
 | `server.idle.timeout.ms` | 60000 | per-connection idle timeout |
 | `server.worker.threads` | 16 | bounded server worker pool size |
 
+Configuration is validated strictly: port values must be 1–65535, every
+numeric setting (timeouts, intervals, retries, thread and connection
+limits) must be a positive integer, and endpoint indexes must be contiguous
+(`server.0`, `server.1`, … with no gaps). Invalid values abort startup with
+a property-specific `IllegalArgumentException`.
+
 ## Metrics reported
 
 Separate measurements (all `System.nanoTime()`, client-observed):
@@ -157,7 +171,11 @@ Separate measurements (all `System.nanoTime()`, client-observed):
   interruption ~2.0 s → messages served by backup → both servers killed →
   `SERVICE UNAVAILABLE` with periodic retries → backup restarted →
   `SERVICE RESTORED` → messaging resumed. Metrics printed throughout.
-- Automated suite: 15/15 pass (see `./run.sh test`).
+- Automated suite: 21/21 pass (see `./run.sh test`).
+- Failback E2E (with `failback.enabled=true`): primary killed → failover to
+  backup → primary restarted → probe succeeds → `FAILBACK COMPLETE ->
+  PRIMARY`, subsequent messages served by primary; backup connection
+  retained until the replacement was validated.
 
 ## Limitations
 

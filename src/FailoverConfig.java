@@ -115,35 +115,93 @@ public class FailoverConfig {
             if (name == null) {
                 name = i == 0 ? "PRIMARY" : "BACKUP-" + i;
             }
-            String h = host != null ? host : "127.0.0.1";
-            int p = portStr != null ? Integer.parseInt(portStr.trim()) : (i == 0 ? 5000 : 6000 + i - 1);
-            b.endpoints.add(new Endpoint(h, p, name));
+            if (host != null && host.trim().isEmpty()) {
+                throw new IllegalArgumentException("server." + i + ".host must not be empty");
+            }
+            String h = host != null ? host.trim() : "127.0.0.1";
+            int p;
+            if (portStr != null) {
+                p = parseInt("server." + i + ".port", portStr);
+            } else {
+                p = i == 0 ? 5000 : 6000 + i - 1;
+            }
+            if (p < 1 || p > 65535) {
+                throw new IllegalArgumentException(
+                        "server." + i + ".port must be in range 1-65535, got " + p);
+            }
+            if (name.trim().isEmpty()) {
+                throw new IllegalArgumentException("server." + i + ".name must not be empty");
+            }
+            b.endpoints.add(new Endpoint(h, p, name.trim()));
+        }
+        // Detect orphaned higher-numbered endpoints (e.g. server.2 defined
+        // while server.1 is missing) instead of silently ignoring them.
+        int maxDefined = highestEndpointIndex(fileProps);
+        if (maxDefined >= b.endpoints.size()) {
+            throw new IllegalArgumentException(
+                    "endpoint index gap: server." + b.endpoints.size()
+                    + ".* is missing but server." + maxDefined + ".* is defined");
         }
         if (b.endpoints.isEmpty()) {
             b.endpoints.add(new Endpoint("127.0.0.1", 5000, "PRIMARY"));
             b.endpoints.add(new Endpoint("127.0.0.1", 6000, "BACKUP-1"));
         }
 
-        b.connectTimeoutMs = getInt(get, "connect.timeout.ms", 2000);
-        b.responseTimeoutMs = getInt(get, "response.timeout.ms", 2000);
-        b.heartbeatIntervalMs = getInt(get, "heartbeat.interval.ms", 1000);
-        b.maxRetries = getInt(get, "max.retries", 3);
+        b.connectTimeoutMs = getPositiveInt(get, "connect.timeout.ms", 2000);
+        b.responseTimeoutMs = getPositiveInt(get, "response.timeout.ms", 2000);
+        b.heartbeatIntervalMs = getPositiveInt(get, "heartbeat.interval.ms", 1000);
+        b.maxRetries = getPositiveInt(get, "max.retries", 3);
         b.failbackEnabled = getBool(get, "failback.enabled", false);
-        b.failbackIntervalMs = getInt(get, "failback.interval.ms", 10000);
-        b.serverMaxConnections = getInt(get, "server.max.connections", 50);
-        b.serverIdleTimeoutMs = getInt(get, "server.idle.timeout.ms", 60000);
-        b.serverWorkerThreads = getInt(get, "server.worker.threads", 16);
+        b.failbackIntervalMs = getPositiveInt(get, "failback.interval.ms", 10000);
+        b.serverMaxConnections = getPositiveInt(get, "server.max.connections", 50);
+        b.serverIdleTimeoutMs = getPositiveInt(get, "server.idle.timeout.ms", 60000);
+        b.serverWorkerThreads = getPositiveInt(get, "server.worker.threads", 16);
         return b.build();
     }
 
-    private static int getInt(java.util.function.Function<String, String> get, String key, int def) {
+    private static int parseInt(String key, String raw) {
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(key + " must be an integer, got '" + raw + "'");
+        }
+    }
+
+    private static int getPositiveInt(java.util.function.Function<String, String> get,
+                                      String key, int def) {
         String v = get.apply(key);
-        return v != null ? Integer.parseInt(v.trim()) : def;
+        if (v == null) {
+            return def;
+        }
+        int n = parseInt(key, v);
+        if (n <= 0) {
+            throw new IllegalArgumentException(key + " must be > 0, got " + n);
+        }
+        return n;
     }
 
     private static boolean getBool(java.util.function.Function<String, String> get, String key, boolean def) {
         String v = get.apply(key);
         return v != null ? Boolean.parseBoolean(v.trim()) : def;
+    }
+
+    /** Highest server.N index mentioned in file or system properties (-1 if none). */
+    private static int highestEndpointIndex(Properties fileProps) {
+        int max = -1;
+        for (Properties p : new Properties[]{fileProps, System.getProperties()}) {
+            for (String key : p.stringPropertyNames()) {
+                if (key.startsWith("server.") && key.contains(".")) {
+                    String[] parts = key.split("\\.");
+                    if (parts.length >= 2) {
+                        try {
+                            max = Math.max(max, Integer.parseInt(parts[1]));
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                }
+            }
+        }
+        return max;
     }
 
     /** Minimal config for tests: explicit endpoints + small timeouts. */

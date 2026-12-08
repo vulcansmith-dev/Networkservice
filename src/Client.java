@@ -68,7 +68,13 @@ public class Client {
                             + ") - message not sent. Waiting for a server ...");
                     continue;
                 }
-                Protocol.AckResult ack = fm.sendMessage(trimmed);
+                Protocol.AckResult ack;
+                try {
+                    ack = fm.sendMessage(trimmed);
+                } catch (IllegalArgumentException e) {
+                    System.out.println("[CLIENT] " + e.getMessage());
+                    continue;
+                }
                 if (ack != null) {
                     System.out.println("[SERVER " + ack.serverName + "] " + ack.payload);
                 } else if (fm.isConnected()) {

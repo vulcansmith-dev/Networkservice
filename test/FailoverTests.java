@@ -1,6 +1,7 @@
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -265,6 +266,180 @@ public class FailoverTests {
         }
     }
 
+    /**
+     * Primary that can be switched between GOOD (correct heartbeat replies),
+     * BAD (wrong sequence numbers) and PROBE (exactly one good connection,
+     * then bad) modes. Used to simulate a primary that passes its health
+     * probe but dies before the failback connection is established.
+     */
+    static class FlakyPrimaryServer implements AutoCloseable {
+        static final int MODE_GOOD = 0, MODE_BAD = 1, MODE_PROBE = 2;
+        final ServerSocket ss;
+        final Thread thread;
+        volatile boolean running = true;
+        volatile int mode = MODE_BAD;
+        private volatile boolean probeConnUsed = false;
+
+        FlakyPrimaryServer() throws IOException {
+            ss = new ServerSocket(0);
+            thread = new Thread(() -> {
+                while (running) {
+                    try {
+                        Socket s = ss.accept();
+                        // In PROBE mode exactly one connection (the first
+                        // accepted after the mode switch) is allowed to
+                        // answer correctly; all others are bad.
+                        boolean probeCandidate = (mode == MODE_PROBE && !probeConnUsed);
+                        if (probeCandidate) {
+                            probeConnUsed = true;
+                        }
+                        Thread h = new Thread(() -> handle(s, probeCandidate));
+                        h.setDaemon(true);
+                        h.start();
+                    } catch (IOException e) {
+                        if (running) { /* accept error */ }
+                    }
+                }
+            });
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        void setMode(int m) {
+            mode = m;
+            if (m == MODE_PROBE) {
+                probeConnUsed = false;
+            }
+        }
+
+        private void handle(Socket s, boolean probeCandidate) {
+            boolean probeConsumed = false;
+            try {
+                BufferedReader r = new BufferedReader(
+                        new InputStreamReader(s.getInputStream(), java.nio.charset.StandardCharsets.UTF_8));
+                PrintWriter w = new PrintWriter(
+                        new OutputStreamWriter(s.getOutputStream(), java.nio.charset.StandardCharsets.UTF_8), true);
+                String line;
+                while ((line = r.readLine()) != null) {
+                    if (line.startsWith("HEARTBEAT")) {
+                        // Mode is evaluated per message so runtime switches
+                        // affect already-connected clients.
+                        boolean good = (mode == MODE_GOOD)
+                                || (probeCandidate && !probeConsumed);
+                        if (probeCandidate) {
+                            probeConsumed = true;
+                        }
+                        if (good) {
+                            String seq = line.substring("HEARTBEAT".length()).trim();
+                            w.println("HEARTBEAT_OK FAKE " + seq);
+                        } else {
+                            w.println("HEARTBEAT_OK FAKE 999999");
+                        }
+                    } else if (line.startsWith("MSG ")) {
+                        String rest = line.substring(4);
+                        int sp = rest.indexOf(' ');
+                        String id = sp < 0 ? rest : rest.substring(0, sp);
+                        String payload = sp < 0 ? "" : rest.substring(sp + 1);
+                        w.println("ACK " + id + " FAKE " + payload);
+                    } else {
+                        w.println("ERR unknown command");
+                    }
+                    w.flush();
+                }
+            } catch (IOException ignored) {
+            } finally {
+                try { s.close(); } catch (IOException ignored) { }
+            }
+        }
+
+        int port() { return ss.getLocalPort(); }
+
+        public void close() {
+            running = false;
+            try { ss.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    /**
+     * Server that answers heartbeats immediately but delays MSG responses:
+     * first emits a garbage line, then the real ACK after a configurable
+     * delay. Used to verify strict response deadlines.
+     */
+    static class DelayedAckServer implements AutoCloseable {
+        final ServerSocket ss;
+        final Thread thread;
+        final long garbageDelayMs;
+        final long ackDelayMs;
+        volatile boolean running = true;
+
+        DelayedAckServer(long garbageDelayMs, long ackDelayMs) throws IOException {
+            this.garbageDelayMs = garbageDelayMs;
+            this.ackDelayMs = ackDelayMs;
+            ss = new ServerSocket(0);
+            thread = new Thread(() -> {
+                while (running) {
+                    try {
+                        Socket s = ss.accept();
+                        Thread h = new Thread(() -> handle(s));
+                        h.setDaemon(true);
+                        h.start();
+                    } catch (IOException e) {
+                        if (running) { /* accept error */ }
+                    }
+                }
+            });
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        private void handle(Socket s) {
+            try {
+                BufferedReader r = new BufferedReader(
+                        new InputStreamReader(s.getInputStream(), java.nio.charset.StandardCharsets.UTF_8));
+                PrintWriter w = new PrintWriter(
+                        new OutputStreamWriter(s.getOutputStream(), java.nio.charset.StandardCharsets.UTF_8), true);
+                String line;
+                while ((line = r.readLine()) != null) {
+                    if (line.startsWith("HEARTBEAT")) {
+                        String seq = line.substring("HEARTBEAT".length()).trim();
+                        w.println("HEARTBEAT_OK SLOW " + seq);
+                        w.flush();
+                    } else if (line.startsWith("MSG ")) {
+                        String rest = line.substring(4);
+                        int sp = rest.indexOf(' ');
+                        final String id = sp < 0 ? rest : rest.substring(0, sp);
+                        final String payload = sp < 0 ? "" : rest.substring(sp + 1);
+                        Thread responder = new Thread(() -> {
+                            try {
+                                if (garbageDelayMs >= 0) {
+                                    Thread.sleep(garbageDelayMs);
+                                    w.println("GARBAGE unexpected line");
+                                    w.flush();
+                                }
+                                Thread.sleep(ackDelayMs);
+                                w.println("ACK " + id + " SLOW " + payload);
+                                w.flush();
+                            } catch (InterruptedException ignored) {
+                            }
+                        });
+                        responder.setDaemon(true);
+                        responder.start();
+                    }
+                }
+            } catch (IOException ignored) {
+            } finally {
+                try { s.close(); } catch (IOException ignored) { }
+            }
+        }
+
+        int port() { return ss.getLocalPort(); }
+
+        public void close() {
+            running = false;
+            try { ss.close(); } catch (IOException ignored) { }
+        }
+    }
+
     // ---------- tests ----------
 
     public static void register() {
@@ -283,6 +458,12 @@ public class FailoverTests {
         TestRunner.add("13 shutdown during failover", FailoverTests::t13);
         TestRunner.add("14 server shutdown during communication", FailoverTests::t14);
         TestRunner.add("15 failback to recovered primary (opt-in)", FailoverTests::t15);
+        TestRunner.add("16 safe failback: probe ok, connect fails -> stay on backup", FailoverTests::t16);
+        TestRunner.add("17 strict response deadline across stale replies", FailoverTests::t17);
+        TestRunner.add("18 UTF-8 payloads and newline rejection", FailoverTests::t18);
+        TestRunner.add("19 configuration validation fails fast", FailoverTests::t19);
+        TestRunner.add("20 server lifecycle races (shutdown init/active)", FailoverTests::t20);
+        TestRunner.add("21 outage metrics consistency from initial failure", FailoverTests::t21);
     }
 
     static void t01() throws Exception {
@@ -726,6 +907,278 @@ public class FailoverTests {
             fm.shutdown();
         } finally {
             stopServer(b);
+        }
+    }
+
+    // ---------- regression tests for the six reliability fixes ----------
+
+    /**
+     * Safe failback: the primary passes its health probe but becomes
+     * unavailable before the replacement connection is validated. The
+     * client must remain CONNECTED_BACKUP and the backup must stay usable.
+     */
+    static void t16() throws Exception {
+        FlakyPrimaryServer flaky = new FlakyPrimaryServer();
+        ServiceServer b = startServer("BACKUP-1");
+        try {
+            flaky.setMode(FlakyPrimaryServer.MODE_GOOD);
+            Endpoint flakyEp = new Endpoint("127.0.0.1", flaky.port(), "FLAKY");
+            FailoverConfig cfg = clientConfig(true, flakyEp, ep(b, "BACKUP-1"));
+            FailoverManager fm = new FailoverManager(cfg, new Metrics());
+            check(fm.start(), "initial connect failed");
+            check(fm.getState() == ConnectionState.CONNECTED_PRIMARY, "state=" + fm.getState());
+
+            // Primary goes bad -> failover to backup.
+            flaky.setMode(FlakyPrimaryServer.MODE_BAD);
+            awaitConnectedToOther(fm, flaky.port(), 15000);
+            check(fm.getState() == ConnectionState.CONNECTED_BACKUP, "state=" + fm.getState());
+            long failoversAfterOutage = fm.getMetrics().failoverSamples();
+            long interruptionsAfterOutage = fm.getMetrics().interruptionSamples();
+
+            // Primary now answers exactly ONE connection (the probe) then
+            // turns bad again: the probe succeeds but the replacement
+            // connection handshake fails.
+            flaky.setMode(FlakyPrimaryServer.MODE_PROBE);
+
+            // Let several failback intervals elapse.
+            long deadline = System.currentTimeMillis() + 5000;
+            while (System.currentTimeMillis() < deadline) {
+                fm.heartbeatTick();
+                Thread.sleep(100);
+            }
+
+            check(fm.getState() == ConnectionState.CONNECTED_BACKUP,
+                    "client left backup after failed failback: " + fm.getState());
+            check(fm.getCurrentEndpoint().port == b.getPort(), "wrong endpoint");
+
+            // Backup must still be fully usable.
+            Protocol.AckResult ack = fm.sendMessage("backup-still-works");
+            check(ack != null && ack.serverName.equals("BACKUP-1"), "backup unusable after failed failback");
+
+            // Failed failback must not fabricate failover/interruption metrics.
+            check(fm.getMetrics().failoverSamples() == failoversAfterOutage,
+                    "failed failback recorded a failover metric");
+            check(fm.getMetrics().interruptionSamples() == interruptionsAfterOutage,
+                    "failed failback recorded an interruption metric");
+            fm.shutdown();
+        } finally {
+            flaky.close();
+            stopServer(b);
+        }
+    }
+
+    /**
+     * Strict response deadline: a stale/garbage line arriving mid-exchange
+     * must not extend the overall request deadline.
+     */
+    static void t17() throws Exception {
+        // Case A: garbage at 250ms, ACK at 600ms, timeout 400ms -> must FAIL.
+        DelayedAckServer slow = new DelayedAckServer(250, 350);
+        try {
+            FailoverConfig cfg1 = clientConfig(false, new Endpoint("127.0.0.1", slow.port(), "SLOW"));
+            FailoverManager fm = new FailoverManager(cfg1, new Metrics());
+            check(fm.start(), "start failed");
+            long t0 = System.nanoTime();
+            Protocol.AckResult ack = fm.sendMessage("deadline-test");
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000;
+            check(ack == null, "late ACK was accepted past the deadline");
+            check(elapsedMs < 3000, "request took too long: " + elapsedMs + " ms");
+            check(fm.getMetrics().appFailed() >= 1, "failed request not counted");
+            fm.shutdown();
+        } finally {
+            slow.close();
+        }
+
+        // Case B: garbage immediately, ACK after 80ms -> must SUCCEED
+        // (stale line discarded, valid ACK matched within deadline).
+        DelayedAckServer fast = new DelayedAckServer(0, 80);
+        try {
+            FailoverConfig cfg = clientConfig(false, new Endpoint("127.0.0.1", fast.port(), "FAST"));
+            FailoverManager fm = new FailoverManager(cfg, new Metrics());
+            check(fm.start(), "start failed");
+            Protocol.AckResult ack = fm.sendMessage("stale-then-ack");
+            check(ack != null, "valid ACK after stale line was rejected");
+            check(ack.payload.equals("stale-then-ack"), "payload=" + ack.payload);
+            fm.shutdown();
+        } finally {
+            fast.close();
+        }
+    }
+
+    /** UTF-8 round-trip and CR/LF payload rejection. */
+    static void t18() throws Exception {
+        ServiceServer p = startServer("PRIMARY");
+        try {
+            FailoverConfig cfg = clientConfig(false, ep(p, "PRIMARY"));
+            FailoverManager fm = new FailoverManager(cfg, new Metrics());
+            check(fm.start(), "initial connect failed");
+
+            String unicode = "héllo →  ✓";
+            Protocol.AckResult ack = fm.sendMessage(unicode);
+            check(ack != null, "unicode send failed");
+            check(ack.payload.equals(unicode), "payload corrupted: " + ack.payload);
+
+            boolean threw = false;
+            try {
+                fm.sendMessage("bad\npayload");
+            } catch (IllegalArgumentException e) {
+                threw = true;
+            }
+            check(threw, "newline payload not rejected");
+            threw = false;
+            try {
+                fm.sendMessage("bad\rpayload");
+            } catch (IllegalArgumentException e) {
+                threw = true;
+            }
+            check(threw, "CR payload not rejected");
+
+            check(fm.getMetrics().appOk() == 1, "appOk=" + fm.getMetrics().appOk());
+            fm.shutdown();
+        } finally {
+            stopServer(p);
+        }
+    }
+
+    /** Configuration validation must fail fast with property-specific errors. */
+    static void t19() {
+        String[][] badConfigs = {
+            {"server.0.port", "0"},
+            {"server.0.port", "70000"},
+            {"server.0.port", "abc"},
+            {"server.0.host", "   "},
+            {"max.retries", "0"},
+            {"heartbeat.interval.ms", "-5"},
+            {"connect.timeout.ms", "0"},
+            {"response.timeout.ms", "-1"},
+            {"server.worker.threads", "0"},
+            {"server.max.connections", "-3"},
+            {"server.idle.timeout.ms", "0"},
+        };
+        for (String[] kv : badConfigs) {
+            Properties p = new Properties();
+            p.setProperty("server.0.host", "127.0.0.1");
+            p.setProperty("server.0.port", "5000");
+            p.setProperty(kv[0], kv[1]);
+            try {
+                FailoverConfig.fromProperties(p);
+                throw new AssertionError("config accepted invalid " + kv[0] + "=" + kv[1]);
+            } catch (IllegalArgumentException e) {
+                check(e.getMessage() != null && e.getMessage().contains(kv[0]),
+                        "error message missing key for " + kv[0] + ": " + e.getMessage());
+            }
+        }
+
+        // Endpoint index gap: server.2 defined without server.1.
+        Properties gap = new Properties();
+        gap.setProperty("server.0.port", "5000");
+        gap.setProperty("server.2.port", "6002");
+        try {
+            FailoverConfig.fromProperties(gap);
+            throw new AssertionError("endpoint gap accepted");
+        } catch (IllegalArgumentException e) {
+            check(e.getMessage().contains("gap"), "gap error message: " + e.getMessage());
+        }
+
+        // A sane config still loads.
+        Properties ok = new Properties();
+        ok.setProperty("server.0.port", "5000");
+        ok.setProperty("server.1.port", "6000");
+        ok.setProperty("max.retries", "5");
+        FailoverConfig cfg = FailoverConfig.fromProperties(ok);
+        check(cfg.endpoints.size() == 2, "endpoints=" + cfg.endpoints.size());
+        check(cfg.maxRetries == 5, "maxRetries=" + cfg.maxRetries);
+    }
+
+    /** Server shutdown during initialization and during active service. */
+    static void t20() throws Exception {
+        // (a) shutdown() before/during start() must not leak or hang.
+        ServiceServer early = new ServiceServer(0, "EARLY", serverTuning(), false);
+        early.shutdown();
+        Thread t = new Thread(early::start, "early-start");
+        t.setDaemon(true);
+        t.start();
+        t.join(3000);
+        check(!t.isAlive(), "start() did not return after shutdown-during-init");
+
+        // (b) graceful shutdown with an active client connection.
+        ServiceServer s = startServer("PRIMARY");
+        Socket client = new Socket("127.0.0.1", s.getPort());
+        client.setSoTimeout(3000);
+        PrintWriter w = new PrintWriter(
+                new OutputStreamWriter(client.getOutputStream(), java.nio.charset.StandardCharsets.UTF_8), true);
+        BufferedReader r = new BufferedReader(
+                new InputStreamReader(client.getInputStream(), java.nio.charset.StandardCharsets.UTF_8));
+        w.println("HEARTBEAT 1");
+        w.flush();
+        check(r.readLine() != null, "no heartbeat reply before shutdown");
+
+        long t0 = System.nanoTime();
+        s.shutdown();
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000;
+        check(elapsedMs < 5000, "shutdown took too long: " + elapsedMs + " ms");
+        // The live client socket must have been closed by shutdown
+        // (EOF or reset are both acceptable proofs).
+        boolean closed;
+        try {
+            closed = (r.read() == -1);
+        } catch (IOException expected) {
+            closed = true;
+        }
+        check(closed, "client socket still open after server shutdown");
+        client.close();
+    }
+
+    /**
+     * Outage metrics when the client starts with NO reachable server and
+     * later recovers: interruption, unavailable-time and recovery must all
+     * be recorded consistently.
+     */
+    static void t21() throws Exception {
+        // Two currently-unused ports -> every endpoint dead at start.
+        int deadPort1 = freePort();
+        int deadPort2 = freePort();
+        check(deadPort1 != deadPort2, "free ports collided");
+
+        FailoverConfig cfg = clientConfig(false,
+                new Endpoint("127.0.0.1", deadPort1, "DEAD-1"),
+                new Endpoint("127.0.0.1", deadPort2, "DEAD-2"));
+        FailoverManager fm = new FailoverManager(cfg, new Metrics());
+        try {
+            check(!fm.start(), "start unexpectedly succeeded");
+            check(fm.getState() == ConnectionState.SERVICE_UNAVAILABLE,
+                    "state=" + fm.getState());
+
+            // Repeated failed reconnect attempts must keep timestamps stable.
+            for (int i = 0; i < 3; i++) {
+                fm.heartbeatTick();
+                Thread.sleep(50);
+            }
+            check(fm.getState() == ConnectionState.SERVICE_UNAVAILABLE, "state=" + fm.getState());
+
+            // Bring one endpoint up -> recovery should succeed.
+            ServiceServer b = restartServer("BACKUP-2", deadPort2);
+            try {
+                awaitConnected(fm, 15000);
+                check(fm.isConnected(), "did not recover");
+                check(fm.getMetrics().interruptionSamples() >= 1, "no interruption metric");
+                check(fm.getMetrics().recoverySamples() >= 1, "no recovery metric");
+                check(fm.getMetrics().unavailableSamples() >= 1, "no unavailable metric");
+                check(fm.getMetrics().availabilityPercent() < 100.0,
+                        "availability should reflect observed outage");
+                check(fm.sendMessage("recovered") != null, "send after recovery failed");
+            } finally {
+                stopServer(b);
+            }
+            fm.shutdown();
+        } finally {
+            fm.shutdown();
+        }
+    }
+
+    private static int freePort() throws IOException {
+        try (ServerSocket s = new ServerSocket(0)) {
+            return s.getLocalPort();
         }
     }
 }

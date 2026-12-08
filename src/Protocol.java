@@ -17,7 +17,16 @@ public final class Protocol {
         return "HEARTBEAT " + seq;
     }
 
+    /**
+     * Builds an application message. The protocol is line-based, so payloads
+     * containing CR or LF are rejected with IllegalArgumentException; all
+     * other characters (including non-ASCII, transported as UTF-8) are allowed.
+     */
     public static String message(long id, String payload) {
+        if (payload.indexOf('\n') >= 0 || payload.indexOf('\r') >= 0) {
+            throw new IllegalArgumentException(
+                    "payload must not contain CR or LF (line-based protocol)");
+        }
         return "MSG " + id + " " + payload;
     }
 
